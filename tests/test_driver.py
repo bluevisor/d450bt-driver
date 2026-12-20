@@ -1,0 +1,209 @@
+import hashlib
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path("tools").resolve()))
+import bt_send
+import d450_print
+
+
+def raster(fields=None, pixels=None, sync=b"3SaR"):
+    header = bytearray(1796)
+    values = {5: 203, 6: 203, 24: 10, 25: 10, 29: 28, 30: 28,
+              32: 8, 33: 8, 34: 28, 41: 1}
+    values.update(fields or {})
+    for index, value in values.items():
+        struct.pack_into("<I" if sync.endswith(b"R") else ">I", header,
+                         256 + 4 * index, value)
+    return sync + header + (pixels if pixels is not None else bytes(range(28)) * 28)
+
+
+def run(data, options="", copies="1", reply=None, stdout=subprocess.PIPE):
+    wait = "0" if reply is None else "2"
+    args = [os.getenv("FILTER", "build/rastertod450bt"), "1", "tester", "label",
+            copies, "WaitForCompletion=" + wait + " " + options]
+    if reply is not None:
+        args = ["bash", "-c", 'exec 3< <(printf "%b" "$1"); shift; exec "$@"',
+                "_", reply] + args
+    return subprocess.run(args, input=data, stdout=stdout, stderr=subprocess.PIPE,
+                          env=dict(os.environ, PPD="ppd/D450BT.ppd"), timeout=8)
+
+
+class Filter(unittest.TestCase):
+    def rejected(self, *args):
+        result = run(*args)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"Sanitizer", result.stderr)
+
+    def test_header(self):
+        for key, value in [(5, 300), (24, 0), (25, 1081), (29, 0), (30, 0),
+                           (32, 1), (33, 24), (34, 27), (34, 29), (35, 1),
+                           (36, 1), (41, 3)] + [(k, 0xffffffff) for k in range(29, 37) if k != 31]:
+            self.rejected(raster({key: value}))
+        self.rejected(raster({32: 1, 33: 1, 34: 3}))
+        for data in [b"", b"junk", raster()[:100], raster()[:-1],
+                     raster(pixels=b"\x1b\xe5short", sync=b"2SaR"),
+                     raster(pixels=b"\x1c\x80", sync=b"2SaR"),
+                     raster(pixels=b"\x1b\x1c\xff", sync=b"2SaR")]:
+            self.rejected(data)
+        self.assertEqual(run(raster() + b"x").returncode, 1)
+
+    def test_limits(self):
+        page = raster()[4:]
+        result = run(b"3SaR" + page * 101)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count(b"PRINT 1,1"), 100)
+
+    def test_options(self):
+        for option in ["copies=-1", "Darkness=8x", "Darkness=16", "GapOffset=-1", "GapHeight=7",
+                       "zePrintRate=0", "Rotate=1", "BlackLevel=9", "ColorOption=other",
+                       "WaitForCompletion=181", "DegreeOfGrayRecognition=0", "Darkness="]:
+            self.rejected(raster(), option)
+        for copies in ["0", "-1", "100", "1e3", "9" * 128]:
+            self.rejected(raster(), "", copies)
+
+    def test_output(self):
+        result = run(raster())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith(b"\r\nPRINT 1,1\r\n"))
+        self.assertEqual(hashlib.sha256(result.stdout).hexdigest(), "7c192ee203cdb87e3aacbc2576b244e09aa7ae4716b15991ada66459f0628cc9")
+        self.assertEqual(run(raster(sync=b"RaS3")).stdout, result.stdout)
+        self.assertEqual(run(raster(pixels=b"\x1b\x1b\0", sync=b"RaS2")).stdout,
+                         result.stdout)
+        for space, fill in [(0, 0), (3, 255)]:
+            self.assertEqual(run(raster({32: 1, 33: 1, 34: 4, 36: space},
+                                        bytes([fill]) * 112)).stdout, result.stdout)
+
+    def test_status(self):
+        self.assertEqual(run(raster(), reply=r"\x7e\x01\x7e:DONE").returncode, 0)
+        self.assertEqual(run(raster(), reply="a" * 62 + ":DONE").returncode, 0)
+        self.assertEqual(run(raster(), reply="a" * 63 + r"\x7e\x00\x7e:DONE").returncode, 1)
+        for reply in [r"\x7e\x00\x7e:DONE", ":DOING", ""]:
+            self.assertEqual(run(raster(), reply=reply).returncode, 1)
+
+    def test_timeout(self):
+        args = ["bash", "-c", 'exec 3< <(sleep 4 2>/dev/null); exec "$@"',
+                "_", os.getenv("FILTER", "build/rastertod450bt"), "1", "tester", "label",
+                "1", "WaitForCompletion=1"]
+        result = subprocess.run(args, input=raster(), capture_output=True, timeout=3)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"Completion unconfirmed", result.stderr)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "Linux write failure")
+    def test_write_error(self):
+        with open("/dev/full", "wb") as out:
+            self.assertEqual(run(raster(), stdout=out).returncode, 1)
+
+    def test_multiple_blocks(self):
+        # Complete TSPL hashes from audited e1427e6, including framing.
+        data = raster({24: 108, 25: 144, 29: 305, 30: 406, 34: 305},
+                      bytes((i * 17 + i // 97) % 256 for i in range(305 * 406)))
+        cases = {
+            "": "e496c36d6aa62e64f42c18dfbd6ae9ba01e7cf979ceed1f4efb9d3a8fdf1775d",
+            "ColorOption=None Rotate=180":
+                "b326b908182644bb8458c3036cc64aa09ceed33e58aa84b145f8a5525cbc992c",
+            "ColorOption=FloydSteinberg zeMediaTracking=Mark Darkness=PrinterDefault":
+                "7dfe5266757f4ccd8d29b040194474820836d84563edbd68d5986e236cd55992",
+        }
+        for options, digest in cases.items():
+            result = run(data, options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(hashlib.sha256(result.stdout).hexdigest(), digest)
+
+    def test_cancel(self):
+        args = [os.getenv("FILTER", "build/rastertod450bt"), "1", "tester", "label",
+                "1", "WaitForCompletion=0"]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=dict(os.environ, DEVICE_URI="test")) as proc:
+            proc.stdin.write(raster())
+            proc.stdin.flush()
+            self.assertTrue(proc.stdout.readline().startswith(b"SIZE "))
+            proc.terminate()
+            out, _ = proc.communicate(timeout=3)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn(b"PRINT ", out)
+
+
+class Installer(unittest.TestCase):
+    def test_selection(self):
+        for listing, success in [("direct bluetooth://other", False),
+                                 ("direct bluetooth://ab\ndirect bluetooth://ab", False),
+                                 ("direct bluetooth://aB", False),
+                                 ("direct bluetooth://other\ndirect bluetooth://ab", True)]:
+            result = subprocess.run(["bash", "-c", "source ./install.sh; unique_device bluetooth://ab"],
+                                    text=True, input=listing + "\n")
+            self.assertEqual(result.returncode == 0, success)
+
+    def test_queue(self):
+        for configured, names, success in [("device for d450bt: usb://other", "", False),
+                                           ("", "D450BT/default", False),
+                                           ("device for D450BT2: usb://other", "D450BT2", True)]:
+            result = subprocess.run(["bash", "-c",
+                                     'source ./install.sh; queue=D450BT; reject_existing "$1" "$2"',
+                                     "_", configured, names], stderr=subprocess.PIPE)
+            self.assertEqual(result.returncode == 0, success)
+
+    def test_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "bad ' $(touch PWNED) ; &\n"
+            folder.mkdir()
+            script = folder / "install.sh"
+            script.write_bytes(Path("install.sh").read_bytes())
+            subprocess.run(["bash", "-c", 'source "$1"; enter_source "$1"; [[ . -ef "$2" ]]',
+                            "_", script, folder], cwd=root, check=True)
+            self.assertFalse((Path(root) / "PWNED").exists())
+
+
+class Direct(unittest.TestCase):
+    def test_commands(self):
+        for text in ['"', "x\rPRINT 1,2", "\n", "\x00", "á", "a" * 129, "\\"]:
+            with self.assertRaises(ValueError):
+                d450_print.text_cmd(text)
+        self.assertTrue(d450_print.text_cmd("Hello").endswith(b'"Hello"\r\n'))
+        for width in [0, 109, float("inf"), float("nan")]:
+            with self.assertRaises(ValueError):
+                d450_print.build_header(width, 10)
+
+    def test_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "data"
+            path.write_bytes(b"123")
+            self.assertEqual(bt_send.read_file(path, 3), b"123")
+            with self.assertRaises(ValueError):
+                bt_send.read_file(path, 2)
+            link = Path(folder) / "link"
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                bt_send.read_file(link, 3)
+
+    def test_device(self):
+        for port in ["/tmp/a", "/dev/cu../a", "/dev/tty", "/dev/cu.a\n"]:
+            with self.assertRaises(ValueError):
+                bt_send.send(b"x", port, "D450BT")
+        with self.assertRaises(ValueError):
+            bt_send.send(bytes(bt_send.MAX_BYTES + 1), "/dev/cu.test", "D450BT")
+
+    @patch("bt_send.time.sleep")
+    @patch("bt_send.select.select", return_value=([], [9], []))
+    @patch("bt_send.os")
+    def test_serial(self, system, select, sleep):
+        system.open.return_value = 9
+        system.fstat.return_value.st_mode = 0o020000
+        system.write.side_effect = [BlockingIOError(), 1, 2]
+        args = (b"abc", "/dev/cu.test", "D450BT")
+        bt_send.send(*args)
+        system.write.assert_called_with(9, b"bc")
+        system.close.assert_called_with(9)
+        system.write.side_effect = [0]
+        with self.assertRaises(OSError):
+            bt_send.send(*args)
+        with patch("bt_send.time.monotonic", side_effect=[0, 0, 181]):
+            with self.assertRaises(TimeoutError):
+                bt_send.send(*args)

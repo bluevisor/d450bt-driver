@@ -1,41 +1,101 @@
 #!/bin/bash
-# Build and install the D450BT driver, then (re)create the print queue.
+# Run from a reviewed, private checkout as the logged-in user.
 set -euo pipefail
-cd "$(dirname "$0")"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset CDPATH CUPS_SERVER CUPS_USER
+driver=/Library/Printers/D450BT
+filter=$driver/rastertod450bt
 
-QUEUE=D450BT
+die() { echo "$*" >&2; exit 1; }
 
-make
+# Match the entire URI field, treating discovery output as data.
+unique_device() {
+    local kind candidate extra matches=0
+    while read -r kind candidate extra; do
+        if [[ $kind == direct && $candidate == "$1" && -z $extra ]]; then
+            matches=$((matches + 1))
+        fi
+    done
+    [[ $matches == 1 ]]
+}
 
-echo "==> Installing filter + PPD (admin)"
-if [ -t 0 ]; then
-    make install
-else
-    # No TTY (e.g. run from an editor/agent): use a GUI admin prompt.
-    osascript -e "do shell script \"install -o root -g wheel -m 755 '$PWD/build/rastertod450bt' /usr/libexec/cups/filter/rastertod450bt && install -o root -g wheel -m 644 '$PWD/ppd/D450BT.ppd' /Library/Printers/PPDs/Contents/Resources/D450BT.ppd\" with administrator privileges"
+enter_source() {
+    case $1 in
+        */*) cd -P -- "${1%/*}/" ;;
+        *) cd -P -- . ;;
+    esac
+}
+
+main() {
+    [[ $# == 2 ]] || die "Usage: $0 D450BT|WCZ245BT-experimental 'device-uri'"
+    case $1 in
+        D450BT) queue=D450BT ;;
+        WCZ245BT-experimental)
+            queue=WCZ245BT-experimental
+            echo "Experimental only. WCZ identity and TSPL compatibility are unverified." >&2 ;;
+        *) die "Unknown model" ;;
+    esac
+    uri=$2
+    [[ $uri =~ ^(bluetooth|usb)://[a-zA-Z0-9][a-zA-Z0-9._:/%?=+\&-]*$ ]] ||
+        die "Expected an explicit Bluetooth or USB URI"
+    [[ $EUID != 0 && -t 0 && -t 1 ]] || die "Run interactively without sudo"
+    enter_source "$0"
+    [[ -d /Library/Printers && ! -L /Library/Printers ]] ||
+        die "Missing or unsafe /Library/Printers"
+    [[ $(/usr/bin/stat -f '%u' /Library/Printers) == 0 ]] || die "Unexpected owner"
+    mode=$(/usr/bin/stat -f '%Lp' /Library/Printers)
+    (( (8#$mode & 0022) == 0 )) || die "Writable printer directory"
+    [[ ! -L ppd && -f ppd/D450BT.ppd && ! -L ppd/D450BT.ppd ]] || die "Unsafe PPD"
+    [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
+    devices=$(/usr/sbin/lpinfo -h localhost -v)
+    unique_device "$uri" <<< "$devices" || die "Device absent or ambiguous"
+    check_queue
+
+    umask 077
+    stage=$(/usr/bin/mktemp -d /private/tmp/d450bt.XXXXXXXX)
+    trap '/bin/rm -f "$stage/filter" "$stage/driver.ppd"; /bin/rmdir "$stage"' EXIT
+    /usr/bin/env -i PATH="$PATH" TMPDIR="$stage" /usr/bin/clang -O2 -Wall \
+        -Wno-deprecated-declarations -arch arm64 -arch x86_64 -o "$stage/filter" \
+        src/rastertod450bt.c src/minilzo/minilzo.c -lcups -lcupsimage -lm
+    /usr/bin/sed "s| 0 rastertod450bt\"| 0 $filter\"|" ppd/D450BT.ppd > "$stage/driver.ppd"
+    /usr/bin/grep -Fqx "*cupsFilter: \"application/vnd.cups-raster 0 $filter\"" "$stage/driver.ppd" ||
+        die "Unexpected filter declaration"
+    printf 'Create unshared %s on %s? Type the queue name to proceed: ' "$queue" "$uri"
+    read -r answer
+    [[ $answer == "$queue" ]] || die "Canceled"
+    /usr/bin/sudo -v
+    /usr/bin/sudo /bin/mkdir -m 755 "$driver"
+    /usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 "$stage/filter" "$filter"
+    check_queue
+    /usr/bin/sudo /usr/sbin/lpadmin -h localhost -p "$queue" -E -v "$uri" \
+        -P "$stage/driver.ppd" -o printer-is-shared=false
+}
+
+check_queue() {
+    local names configured
+    configured=$(/usr/bin/lpstat -h localhost -v 2>&1) || {
+        [[ $configured == "lpstat: No destinations added." ]] || die "Cannot query local queues"
+    }
+    names=$(/usr/bin/lpstat -h localhost -e) || die "Cannot list destinations"
+    reject_existing "$configured" "$names"
+}
+
+reject_existing() {
+    local configured=$1 names=$2 name
+    shopt -s nocasematch
+    while IFS= read -r name; do
+        case $name in
+            "device for $queue:"*) die "Queue already exists" ;;
+        esac
+    done <<< "$configured"
+    while IFS= read -r name; do
+        case ${name%%/*} in
+            "$queue") die "Destination already exists" ;;
+        esac
+    done <<< "$names"
+    shopt -u nocasematch
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
 fi
-
-# Prefer the CUPS bluetooth backend if the printer is paired; that is how
-# the D450BT shows up on this Mac (it does not enumerate as a USB device).
-URI=$(lpinfo -v | awk '/direct bluetooth:/ {print $2; exit}')
-if [ -z "$URI" ]; then
-    URI=$(lpinfo -v | awk '/direct usb:.*[Dd]450/ {print $2; exit}')
-fi
-if [ -z "$URI" ]; then
-    echo "!! No bluetooth/USB URI found via lpinfo -v." >&2
-    echo "   Pair the printer (or plug it in powered on) and re-run," >&2
-    echo "   or create the queue manually:" >&2
-    echo "   lpadmin -p $QUEUE -E -v <uri> -P /Library/Printers/PPDs/Contents/Resources/D450BT.ppd" >&2
-    exit 1
-fi
-
-echo "==> Creating queue '$QUEUE' on $URI"
-lpadmin -x "$QUEUE" 2>/dev/null || true
-lpadmin -p "$QUEUE" -E -v "$URI" \
-        -P /Library/Printers/PPDs/Contents/Resources/D450BT.ppd \
-        -o printer-is-shared=false
-cupsenable "$QUEUE"
-cupsaccept "$QUEUE"
-
-echo "==> Done. Test with:"
-echo "    lp -d $QUEUE -o media=w288h432 <file.pdf>"

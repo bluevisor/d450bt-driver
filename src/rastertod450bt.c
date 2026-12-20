@@ -44,7 +44,8 @@
 
 #include <cups/cups.h>
 #include <cups/ppd.h>
-#include <cups/raster.h>
+#include <stddef.h>
+#include <poll.h>
 #include <cups/sidechannel.h>
 #include <fcntl.h>
 #include <math.h>
@@ -53,7 +54,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
+#include <time.h>
+#include <errno.h>
+#include <strings.h>
+#include "raster.h"
 #include <unistd.h>
 
 #include "minilzo/minilzo.h"
@@ -95,42 +99,55 @@ cancel_job(int sig)
   job_canceled = 1;
 }
 
-/* Emit one TSPL command line and flush, as the vendor's printWithRefresh
- * does for Bluetooth models (no drain between header commands). */
-static void
-cmd(const char *fmt, ...)
-{
-  va_list ap;
+static int failed, side_channel, back_channel;
 
+static void
+emit(const char *fmt, ...)
+{
+  if (failed || job_canceled)
+    return;
+  char line[128];
+  va_list ap;
   va_start(ap, fmt);
-  vprintf(fmt, ap);
+  int n = vsnprintf(line, sizeof(line), fmt, ap);
   va_end(ap);
-  fputs(EOL, stdout);
-  fflush(stdout);
+  if (n < 0 || (size_t)n >= sizeof(line) || job_canceled ||
+      fwrite(line, 1, n, stdout) != (size_t)n || fflush(stdout) || ferror(stdout))
+    failed = 1;
 }
 
-/*
- * Write the framed compressed stream in 32-byte slices. After each slice,
- * flush and ask the backend to drain its output buffer (vendor pacing).
- * drain_stats counts cups_sc_status_t results (0..7).
- */
+#define cmd(format, ...) emit(format EOL, ##__VA_ARGS__)
+
 static void
 paced_send(const unsigned char *buf, size_t len, unsigned drain_stats[8])
 {
-  for (size_t off = 0; off < len && !job_canceled; off += PACE_SLICE)
+  for (size_t off = 0; off < len && !job_canceled && !failed; off += PACE_SLICE)
   {
     size_t n = len - off < PACE_SLICE ? len - off : PACE_SLICE;
-    char   sc_data[1];
-    int    sc_len = 0;
-
-    fwrite(buf + off, 1, n, stdout);
-    fflush(stdout);
-
+    if (fwrite(buf + off, 1, n, stdout) != n || fflush(stdout) || ferror(stdout))
+    {
+      failed = 1;
+      return;
+    }
+    if (!side_channel)
+    {
+      if (getenv("DEVICE_URI"))
+        usleep(50000);
+      continue;
+    }
+    char data[1];
+    int length = 0;
     cups_sc_status_t st = cupsSideChannelDoRequest(CUPS_SC_CMD_DRAIN_OUTPUT,
-                                                   sc_data, &sc_len,
-                                                   PACE_TIMEOUT);
-    if ((int)st >= 0 && (int)st < 8)
-      drain_stats[(int)st]++;
+                                                   data, &length, PACE_TIMEOUT);
+    if ((unsigned)st < 8)
+      drain_stats[st]++;
+    if (st == CUPS_SC_STATUS_NOT_IMPLEMENTED)
+    {
+      usleep(50000);
+      side_channel = 0;
+    }
+    else if (st != CUPS_SC_STATUS_OK && st != CUPS_SC_STATUS_TIMEOUT)
+      failed = 1;
   }
 }
 
@@ -140,8 +157,10 @@ static unsigned char *
 compress_bitmap(const unsigned char *bitmap, size_t len, size_t *stream_len,
                 size_t *max_block, unsigned *blocks)
 {
-  static unsigned char workmem[LZO1X_1_MEM_COMPRESS];
-  size_t         nchunks = (len + LZO_CHUNK - 1) / LZO_CHUNK;
+  static _Alignas(max_align_t) unsigned char workmem[LZO1X_1_MEM_COMPRESS];
+  size_t         nchunks = len / LZO_CHUNK + (len % LZO_CHUNK != 0);
+  if (!len || nchunks > (SIZE_MAX - 4) / (4 + LZO_CHUNK_MAX))
+    return NULL;
   unsigned char *stream = malloc(nchunks * (4 + LZO_CHUNK_MAX) + 4);
   size_t         pos = 0;
 
@@ -157,7 +176,7 @@ compress_bitmap(const unsigned char *bitmap, size_t len, size_t *stream_len,
     lzo_uint out_len = LZO_CHUNK_MAX;
 
     if (lzo1x_1_compress(bitmap + off, in_len, stream + pos + 4, &out_len,
-                         workmem) != LZO_E_OK)
+                         workmem) != LZO_E_OK || out_len > LZO_CHUNK_MAX)
     {
       free(stream);
       return (NULL);
@@ -181,21 +200,15 @@ compress_bitmap(const unsigned char *bitmap, size_t len, size_t *stream_len,
   return (stream);
 }
 
-/* Look up a numeric option, falling back to the PPD default, then to dflt. */
 static int
-int_option(const char *name, int num_options, cups_option_t *options,
-           ppd_file_t *ppd, int dflt)
+number(const char *value, int low, int high)
 {
-  const char   *value = cupsGetOption(name, num_options, options);
-  ppd_choice_t *choice;
-
-  if (!value && ppd && (choice = ppdFindMarkedChoice(ppd, name)) != NULL)
-    value = choice->choice;
-
-  if (!value || !*value || !strcasecmp(value, "Default"))
-    return (dflt);
-
-  return (atoi(value));
+  char *end;
+  if (!value || *value < '0' || *value > '9')
+    return -1;
+  errno = 0;
+  long n = strtol(value, &end, 10);
+  return errno || *end || n < low || n > high ? -1 : (int)n;
 }
 
 static const char *
@@ -208,162 +221,153 @@ str_option(const char *name, int num_options, cups_option_t *options,
   if (!value && ppd && (choice = ppdFindMarkedChoice(ppd, name)) != NULL)
     value = choice->choice;
 
-  return (value && *value ? value : dflt);
+  return (value ? value : dflt);
 }
 
 static double
 now_seconds(void)
 {
-  struct timeval tv;
-
-  gettimeofday(&tv, NULL);
-  return (tv.tv_sec + tv.tv_usec / 1e6);
-}
-
-/* Log a back-channel response in hex + printable form. */
-static void
-log_response(const char *what, const unsigned char *buf, ssize_t n)
-{
-  char hex[3 * 64 + 1], txt[64 + 1];
-  ssize_t i;
-
-  for (i = 0; i < n && i < 64; i++)
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts))
   {
-    snprintf(hex + 3 * i, 4, "%02x ", buf[i]);
-    txt[i] = buf[i] >= 0x20 && buf[i] < 0x7F ? buf[i] : '.';
+    failed = 1;
+    return 0;
   }
-  txt[i] = '\0';
-  fprintf(stderr, "DEBUG: %s: %zd bytes: %s(\"%s\")\n", what, n, hex, txt);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-/*
- * After PRINT: watch the back channel for the per-job SPP ACK
- * (7E 01 7E = accepted, 7E 00 7E = rejected) and poll SSSGETPRINTING
- * (reply ":DOING"/":DONE"/":PAUSE") until the printer reports done.
- * Keeps the connection open while the printer is still working and
- * tells us definitively whether a job was accepted. Gives up quickly
- * when the firmware answers neither (3 consecutive silent reads).
- */
-static void
-wait_printer_done(int wait_secs)
+/* Keep a sliding window across reads. A rejection overrides DONE in the
+ * same response. ACK alone does not establish physical completion. */
+static int
+wait_printer_done(int seconds)
 {
-  double deadline = now_seconds() + wait_secs;
-  int    silent = 0;
-
-  while (now_seconds() < deadline && !job_canceled)
+  if (!back_channel)
+    return 0;
+  double deadline = now_seconds() + seconds;
+  unsigned char window[5] = {0};
+  double next_query = 0;
+  /* Bound even a backend continuously sending garbage. */
+  for (int polls = 0; polls < 64 * seconds && !failed && !job_canceled; polls++)
   {
-    unsigned char resp[64];
-    ssize_t       n;
-
-    fputs("SSSGETPRINTING" EOL, stdout);
-    fflush(stdout);
-
-    n = cupsBackChannelRead((char *)resp, sizeof(resp), 2.0);
-    if (n > 0)
+    double now = now_seconds();
+    if (now >= deadline)
+      break;
+    if (now >= next_query)
     {
-      silent = 0;
-      log_response("printer response", resp, n);
-
-      if (memmem(resp, n, "\x7e\x00\x7e", 3))
-        fprintf(stderr, "ERROR: printer REJECTED the job (7E 00 7E NACK)\n");
-      if (memmem(resp, n, "\x7e\x01\x7e", 3))
-        fprintf(stderr, "DEBUG: printer ACKed the job (7E 01 7E)\n");
-      if (memmem(resp, n, "DONE", 4))
+      cmd("SSSGETPRINTING");
+      next_query = now + 1;
+    }
+    if (failed || job_canceled)
+      break;
+    /* Some CUPS versions read even when select times out. Poll the
+     * dedicated CUPS back-channel pipe directly before reading. */
+    struct pollfd channel = {3, POLLIN, 0};
+    int ms = (int)ceil((fmin(next_query, deadline) - now) * 1000);
+    int ready = poll(&channel, 1, ms);
+    if (!ready || (ready < 0 && errno == EINTR))
+      continue;
+    if (ready < 0 || !(channel.revents & POLLIN))
+      return 0;
+    unsigned char buf[64];
+    ssize_t n = read(channel.fd, buf, sizeof(buf));
+    if (n <= 0)
+      return 0;
+    int done = 0;
+    for (ssize_t i = 0; i < n; i++)
+    {
+      memmove(window, window + 1, 4);
+      window[4] = buf[i];
+      if (!memcmp(window + 2, "\x7e\x00\x7e", 3))
       {
-        fprintf(stderr, "INFO: Printer reports printing done.\n");
-        return;
+        fputs("ERROR: Printer rejected job\n", stderr);
+        return 0;
       }
+      if (!memcmp(window + 2, "\x7e\x01\x7e", 3))
+        fputs("DEBUG: Printer ACK\n", stderr);
+      if (!memcmp(window, ":DONE", 5))
+        done = 1;
     }
-    else if (++silent >= 3)
-    {
-      fprintf(stderr, "DEBUG: no status responses; firmware likely "
-                      "ignores SSSGETPRINTING\n");
-      return;
-    }
-
-    sleep(1);
+    if (done)
+      return 1;
   }
+  return 0;
 }
 
 int
 main(int argc, char *argv[])
 {
-  int                fd;         /* Raster file descriptor */
-  cups_raster_t     *ras;        /* Raster stream */
-  cups_page_header2_t header;    /* Current page header */
-  int                page = 0;
-  int                num_options;
-  cups_option_t     *options;
-  ppd_file_t        *ppd;
-  int                copies;
-  unsigned           drain_stats[8] = { 0 };
-
-  if (argc < 6 || argc > 7)
-  {
-    fputs("Usage: rastertod450bt job user title copies options [file]\n", stderr);
-    return (1);
-  }
-
-  if (argc == 7)
-  {
-    if ((fd = open(argv[6], O_RDONLY)) < 0)
-    {
-      perror("ERROR: Unable to open raster file");
-      return (1);
-    }
-  }
-  else
-    fd = 0;
-
-  copies = atoi(argv[4]);
-  if (copies < 1)
-    copies = 1;
-
-  num_options = cupsParseOptions(argv[5], 0, &options);
-
-  ppd = ppdOpenFile(getenv("PPD"));
+  cups_page_header2_t header;
+  struct raster raster;
+  int page = 0, status = 1;
+  unsigned drain_stats[8] = {0};
+  cups_option_t *options = NULL;
+  FILE *input = stdin;
+  struct sigaction action = {0};
+  action.sa_handler = cancel_job;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
+    return 1;
+  signal(SIGPIPE, SIG_IGN);
+  if (setvbuf(stdout, NULL, _IONBF, 0))
+    return 1;
+  side_channel = fcntl(CUPS_SC_FD, F_GETFD) >= 0;
+  back_channel = fcntl(3, F_GETFD) >= 0;
+  if (argc < 6 || argc > 7 || strlen(argv[5]) > 16384)
+    return 1;
+  int copies = number(argv[4], 1, 99);
+  int num_options = cupsParseOptions(argv[5], 0, &options);
+  const char *path = getenv("PPD");
+  ppd_file_t *ppd = path ? ppdOpenFile(path) : NULL;
+  if (path && !ppd)
+    goto cleanup;
   if (ppd)
-  {
     ppdMarkDefaults(ppd);
-    cupsMarkOptions(ppd, num_options, options);
-  }
 
-  signal(SIGTERM, cancel_job);
-
-  if (lzo_init() != LZO_E_OK)
+#define OPT(key, fallback) str_option(key, num_options, options, ppd, fallback)
+  const char *darkness = OPT("Darkness", "PrinterDefault");
+  int density = !strcasecmp(darkness, "PrinterDefault") ||
+                !strcasecmp(darkness, "Default") ? 0 : number(darkness, 1, 15);
+  int speed = number(OPT("zePrintRate", "4"), 2, 6);
+  int gap_mm = number(OPT("GapHeight", "3"), 2, 6);
+  int gap_off = number(OPT("GapOffset", "0"), 0, 3);
+  int gray_idx = number(OPT("DegreeOfGrayRecognition", "4"), 1, 7);
+  int black_idx = number(OPT("BlackLevel", "2"), 1, 8);
+  int rotate = number(OPT("Rotate", "0"), 0, 180);
+  int wait_secs = number(OPT("WaitForCompletion", "60"), 0, 180);
+  const char *tracking = OPT("zeMediaTracking", "Web");
+  const char *coloropt = OPT("ColorOption", "GrayScale");
+  const char *requested = cupsGetOption("copies", num_options, options);
+  if ((requested && number(requested, 1, 99) < 1) ||
+      copies < 1 || density < 0 || speed < 0 || gap_mm < 0 || gap_off < 0 ||
+      gray_idx < 1 || black_idx < 1 || (rotate != 0 && rotate != 180) ||
+      wait_secs < 0 || (wait_secs && !back_channel) ||
+      (strcasecmp(tracking, "Web") && strcasecmp(tracking, "Gap") &&
+       strcasecmp(tracking, "Continuous") && strcasecmp(tracking, "Mark") &&
+       strcasecmp(tracking, "BLine")) ||
+      (strcasecmp(coloropt, "GrayScale") && strcasecmp(coloropt, "None") &&
+       strcasecmp(coloropt, "FloydSteinberg")))
   {
-    fputs("ERROR: lzo_init failed\n", stderr);
-    return (1);
+    fputs("ERROR: Invalid options or missing requested back channel\n", stderr);
+    goto cleanup;
   }
+  if (argc == 7 && !(input = fopen(argv[6], "rb")))
+    goto cleanup;
+  if (lzo_init() != LZO_E_OK || !start_raster(&raster, input))
+    goto cleanup;
 
-  ras = cupsRasterOpen(fd, CUPS_RASTER_READ);
-
-  while (cupsRasterReadHeader2(ras, &header))
+  while (!job_canceled && !failed)
   {
-    if (job_canceled)
+    int result = next_page(&raster, &header);
+    if (result == 0 && page)
+    {
+      status = 0;
       break;
-
-    page++;
+    }
+    if (result != 1 || ++page > MAX_PAGES)
+      goto cleanup;
     fprintf(stderr, "PAGE: %d %d\n", page, copies);
-    fprintf(stderr, "INFO: Printing page %d\n", page);
-
-    /* Label geometry in mm, from the page size in points. */
-    double width_mm  = header.PageSize[0] * 25.4 / 72.0;
+    double width_mm = header.PageSize[0] * 25.4 / 72.0;
     double height_mm = header.PageSize[1] * 25.4 / 72.0;
-
-    const char *darkness = str_option("Darkness", num_options, options, ppd,
-                                      "PrinterDefault");
-    int speed   = int_option("zePrintRate", num_options, options, ppd, 4);
-    int gap_mm  = int_option("GapHeight", num_options, options, ppd, 3);
-    int gap_off = int_option("GapOffset", num_options, options, ppd, 0);
-    const char *tracking = str_option("zeMediaTracking", num_options, options,
-                                      ppd, "Web");
-    const char *coloropt = str_option("ColorOption", num_options, options,
-                                      ppd, "GrayScale");
-    int gray_idx  = int_option("DegreeOfGrayRecognition", num_options, options,
-                               ppd, 4);
-    int black_idx = int_option("BlackLevel", num_options, options, ppd, 2);
-    int rotate    = int_option("Rotate", num_options, options, ppd, 0) != 0;
 
     enum render_mode mode;
     if (!strcasecmp(coloropt, "GrayScale"))
@@ -373,21 +377,19 @@ main(int argc, char *argv[])
     else
       mode = RENDER_THRESHOLD;
 
-    if (gray_idx < 1) gray_idx = 1;
-    if (gray_idx > 7) gray_idx = 7;
-    if (black_idx < 1) black_idx = 1;
-    if (black_idx > 8) black_idx = 8;
-
     int gray_floor = gray_levels[gray_idx - 1];
     int black_thr  = black_levels[black_idx - 1];
 
     unsigned width      = header.cupsWidth;
     unsigned height     = header.cupsHeight;
     unsigned row_bytes  = (width + 7) / 8;
-    unsigned in_bytes   = header.cupsBytesPerLine;
+    if (height > SIZE_MAX / row_bytes)
+      goto cleanup;
+    /* Width is bounded by MAX_WIDTH before additions or allocation. */
+    size_t bitmap_size = (size_t)row_bytes * height;
 
-    unsigned char *line   = malloc(in_bytes);
-    unsigned char *bitmap = malloc((size_t)row_bytes * height);
+    unsigned char *line   = malloc(header.cupsBytesPerLine);
+    unsigned char *bitmap = malloc(bitmap_size);
     /* Floyd-Steinberg error rows (signed, one extra slot each side) */
     int *err_cur  = calloc(width + 2, sizeof(int));
     int *err_next = calloc(width + 2, sizeof(int));
@@ -395,18 +397,20 @@ main(int argc, char *argv[])
     if (!line || !bitmap || !err_cur || !err_next)
     {
       fputs("ERROR: Out of memory\n", stderr);
-      return (1);
+      failed = 1;
+      goto release;
     }
 
     /* TSPL bitmap: bit 1 = blank, bit 0 = black. Start all blank. */
-    memset(bitmap, 0xFF, (size_t)row_bytes * height);
+    memset(bitmap, 0xFF, bitmap_size);
 
     for (unsigned y = 0; y < height; y++)
     {
-      if (cupsRasterReadPixels(ras, line, in_bytes) < 1)
-        break;
-      if (job_canceled)
-        break;
+      if (job_canceled || !read_row(&raster, &header, y, line))
+      {
+        failed = 1;
+        goto release;
+      }
 
       memset(err_next, 0, (width + 2) * sizeof(int));
 
@@ -417,9 +421,11 @@ main(int argc, char *argv[])
         int black;
 
         if (header.cupsBitsPerPixel == 1)
-          gray = (line[x >> 3] & (0x80 >> (x & 7))) ? 0 : 255;
+          gray = (line[x >> 3] & (0x80 >> (x & 7))) ? 255 : 0;
         else
           gray = line[x];
+        if (header.cupsColorSpace == CUPS_CSPACE_K)
+          gray = 255 - gray;
 
         switch (mode)
         {
@@ -466,6 +472,20 @@ main(int argc, char *argv[])
 
     if (!job_canceled)
     {
+      size_t         stream_len = 0, max_block = 0;
+      unsigned       blocks = 0;
+      unsigned char *stream = compress_bitmap(bitmap,
+                                              bitmap_size,
+                                              &stream_len, &max_block,
+                                              &blocks);
+
+      if (!stream)
+      {
+        fputs("ERROR: LZO compression failed\n", stderr);
+        failed = 1;
+        goto release;
+      }
+
       /* Header commands: vendor order and formats, byte-exact. */
       cmd("SIZE %ld mm,%ld mm", lround(width_mm), lround(height_mm));
       cmd("REFERENCE 0,0");
@@ -480,33 +500,18 @@ main(int argc, char *argv[])
 
       cmd("SET TEAR ON");
       cmd("OFFSET 0 mm");
-      if (strcasecmp(darkness, "PrinterDefault") &&
-          strcasecmp(darkness, "Default") && *darkness)
-        cmd("DENSITY %d", atoi(darkness));
+      if (density)
+        cmd("DENSITY %d", density);
       cmd("SPEED %d", speed);
       cmd("CLS");
-
-      size_t         stream_len = 0, max_block = 0;
-      unsigned       blocks = 0;
-      unsigned char *stream = compress_bitmap(bitmap,
-                                              (size_t)row_bytes * height,
-                                              &stream_len, &max_block,
-                                              &blocks);
-
-      if (!stream)
-      {
-        fputs("ERROR: LZO compression failed\n", stderr);
-        return (1);
-      }
 
       fprintf(stderr,
               "DEBUG: page %d: %ux%u px, mode=%s rotate=%d, bitmap=%zu B, "
               "stream=%zu B in %u blocks (max %zu B)\n",
               page, width, height, coloropt, rotate,
-              (size_t)row_bytes * height, stream_len, blocks, max_block);
+              bitmap_size, stream_len, blocks, max_block);
 
-      printf("BITMAP 0,0,%u,%u,4,", row_bytes, height);
-      fflush(stdout);
+      emit("BITMAP 0,0,%u,%u,4,", row_bytes, height);
 
       double t0 = now_seconds();
       paced_send(stream, stream_len, drain_stats);
@@ -514,8 +519,9 @@ main(int argc, char *argv[])
 
       free(stream);
 
-      printf(EOL "PRINT 1,%d" EOL, copies);
-      fflush(stdout);
+      cmd(EOL "PRINT 1,%d", copies);
+      if (failed || job_canceled)
+        goto release;
 
       fprintf(stderr,
               "DEBUG: page %d sent in %.1f s (%.0f B/s); drain: ok=%u "
@@ -530,30 +536,30 @@ main(int argc, char *argv[])
       fprintf(stderr, "INFO: Page %d sent (%ux%u px, %.1fx%.1f mm)\n",
               page, width, height, width_mm, height_mm);
 
-      int wait_secs = int_option("WaitForCompletion", num_options, options,
-                                 ppd, 60);
-      if (wait_secs > 0)
-        wait_printer_done(wait_secs);
+      if (wait_secs && !wait_printer_done(wait_secs))
+      {
+        fputs("ERROR: Completion unconfirmed. Check printer before retrying.\n", stderr);
+        failed = 1;
+      }
     }
 
+release:
     free(line);
     free(bitmap);
     free(err_cur);
     free(err_next);
   }
 
-  cupsRasterClose(ras);
-  if (fd != 0)
-    close(fd);
+cleanup:
+  if (input && input != stdin)
+    fclose(input);
   if (ppd)
     ppdClose(ppd);
-
-  if (page == 0)
+  cupsFreeOptions(num_options, options);
+  if (status || failed || job_canceled)
   {
-    fputs("ERROR: No pages found in raster data\n", stderr);
-    return (1);
+    fputs("ERROR: Job failed or canceled\n", stderr);
+    return 1;
   }
-
-  fprintf(stderr, "INFO: Ready to print.\n");
-  return (0);
+  return 0;
 }

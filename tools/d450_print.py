@@ -5,22 +5,21 @@ Sends a test pattern (or an image) straight to the printer's Bluetooth
 serial port. Useful for verifying the TSPL protocol before debugging the
 CUPS pipeline.
 
-Usage:
-  ./d450_print.py --test                          # built-in test label
-  ./d450_print.py image.png --width 100 --height 150
-  ./d450_print.py --text "HELLO"                  # quick text label
-
-Requires: pillow (only for image mode): pip install pillow
+Requires Pillow only for PNG/JPEG mode.
 """
 import argparse
+import io
 import sys
-import time
 
-DEFAULT_PORT = "/dev/cu.D450BT-Z"
+from bt_send import device_args, read_file, send
+
 EOL = b"\r\n"
 
 
 def build_header(width_mm, height_mm, gap_mm=3, density=8, speed=4):
+    if not (4 <= width_mm <= 108 and 4 <= height_mm <= 381 and
+            2 <= gap_mm <= 6 and 1 <= density <= 15 and 2 <= speed <= 6):
+        raise ValueError("invalid label dimensions, gap, density or speed")
     cmds = [
         f"SIZE {width_mm:.1f} mm,{height_mm:.1f} mm".encode(),
         f"GAP {gap_mm} mm,0 mm".encode(),
@@ -40,11 +39,21 @@ def bitmap_cmd(row_bytes, rows, bits):
     return b"BITMAP 0,0,%d,%d,0," % (row_bytes, rows) + bits + EOL
 
 
-def image_to_bits(img, width_px):
-    from PIL import Image
+def text_cmd(text):
+    if not 1 <= len(text) <= 128 or any(
+            not 32 <= ord(c) <= 126 or c in ('"', chr(92)) for c in text):
+        raise ValueError("use 1-128 printable ASCII characters without quotes or backslashes")
+    return f'TEXT 20,20,"3",0,2,2,"{text}"'.encode("ascii") + EOL
 
+
+def image_to_bits(img, width_px, height_px):
+    if img.width * img.height > 16_000_000:
+        raise ValueError("source image too large")
     ratio = width_px / img.width
-    img = img.resize((width_px, max(1, int(img.height * ratio))))
+    rows = max(1, int(img.height * ratio))
+    if rows > height_px:
+        raise ValueError("scaled image exceeds label height")
+    img = img.resize((width_px, rows))
     img = img.convert("L").convert("1")  # Pillow dithers (Floyd-Steinberg)
     row_bytes = (img.width + 7) // 8
     out = bytearray([0xFF] * row_bytes * img.height)
@@ -92,41 +101,40 @@ def main():
     ap.add_argument("image", nargs="?", help="PNG/JPEG to print")
     ap.add_argument("--test", action="store_true", help="print test pattern")
     ap.add_argument("--text", help="print a quick text label using TSPL fonts")
-    ap.add_argument("--port", default=DEFAULT_PORT)
+    device_args(ap)
     ap.add_argument("--width", type=float, default=50, help="label width mm")
     ap.add_argument("--height", type=float, default=30, help="label height mm")
     ap.add_argument("--gap", type=float, default=3, help="gap mm")
     ap.add_argument("--density", type=int, default=8)
     ap.add_argument("--speed", type=int, default=4)
-    ap.add_argument("--dpi", type=int, default=203)
+    ap.add_argument("--dpi", type=int, choices=[203], default=203)
     args = ap.parse_args()
 
-    payload = build_header(args.width, args.height, args.gap,
-                           args.density, args.speed)
+    if sum((args.text is not None, args.test, args.image is not None)) != 1:
+        ap.error("give exactly one image, --test, or --text")
+    try:
+        payload = build_header(args.width, args.height, args.gap,
+                               args.density, args.speed)
+        width = round(args.width / 25.4 * args.dpi)
+        height = round(args.height / 25.4 * args.dpi)
+        if args.text is not None:
+            payload += text_cmd(args.text)
+        elif args.test:
+            bits, stride, rows = test_pattern(width, height)
+            payload += bitmap_cmd(stride, rows, bits)
+        else:
+            from PIL import Image
 
-    if args.text:
-        payload += (f'TEXT 20,20,"3",0,2,2,"{args.text}"').encode() + EOL
-    elif args.test:
-        bits, row_bytes, rows = test_pattern()
-        payload += bitmap_cmd(row_bytes, rows, bits)
-    elif args.image:
-        from PIL import Image
-
-        width_px = int(args.width / 25.4 * args.dpi)
-        bits, row_bytes, rows = image_to_bits(Image.open(args.image), width_px)
-        payload += bitmap_cmd(row_bytes, rows, bits)
-    else:
-        ap.error("give an image, --test, or --text")
-
-    payload += b"PRINT 1,1" + EOL
-
-    print(f"Sending {len(payload)} bytes to {args.port} ...")
-    with open(args.port, "wb", buffering=0) as port:
-        # BT SPP chokes on large single writes; chunk it.
-        for i in range(0, len(payload), 512):
-            port.write(payload[i:i + 512])
-            time.sleep(0.02)
-    print("Done.")
+            data = read_file(args.image, 8_000_000)
+            try:
+                with Image.open(io.BytesIO(data), formats=["PNG", "JPEG"]) as image:
+                    bits, stride, rows = image_to_bits(image, width, height)
+            except Image.DecompressionBombError as error:
+                raise ValueError("source image too large") from error
+            payload += bitmap_cmd(stride, rows, bits)
+        send(payload + b"PRINT 1,1" + EOL, args.port, args.model)
+    except (ImportError, OSError, ValueError) as error:
+        ap.error(str(error))
 
 
 if __name__ == "__main__":

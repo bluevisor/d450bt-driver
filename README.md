@@ -1,28 +1,143 @@
-# D450BT macOS Driver
+# D450BT macOS driver
 
-Native CUPS driver for the D450BT thermal label printer (Aimo/Quyin family,
-203 dpi, TSPL protocol). Replaces the vendor's Intel-only `rastertolabeltspl`
-filter with a universal (arm64 + x86_64) binary. Output is verified
-**byte-identical** to the vendor filter for its GrayScale and B&W modes on
-identical raster input.
+CUPS raster to TSPL for the 203 dpi D450BT. The reference for regression
+tests is the D450BT filter at `e1427e61f93ff246b45f6a8ea87b089eb99c93b8`.
+Hardware observations below are from the original D450BT project.
 
-## Layout
+**WCZ 245BT is experimental and untested.** The Bluetooth name
+`QR380A-245-2158` and possible PM-245-BT designation establish neither
+model identity nor TSPL, compression, media, or status compatibility.
+The experimental queue uses exactly the D450BT protocol. Verify the
+physical unit, Bluetooth address, 203 dpi resolution and supported command
+set independently before sending anything. Stop if uncertain.
 
-- `src/rastertod450bt.c` — CUPS raster → TSPL filter
-- `ppd/D450BT.ppd` — printer description (sizes, tracking, darkness, speed, rendering)
-- `install.sh` — build, install filter + PPD, create the `D450BT` queue
-- `tools/d450_print.py` — direct-to-serial test tool (bypasses CUPS)
-- `Makefile`
+## Apple Silicon local checks
 
-## Install
+Target macOS 11+ on arm64 with Xcode Command Line Tools, Python 3 and
+legacy CUPS 2.x PPD/filter support. This is a build target, not a tested
+version matrix. Apple deprecated PPD drivers and releases may lack the
+Bluetooth backend, CUPS headers/libraries or permission to execute a
+third-party filter. Keep SIP and Gatekeeper enabled. Stop on a policy
+error or missing prerequisite. Never modify the sealed system volume.
+
+Use a clean private checkout. Review the branch diff, including the PPD,
+installer, C sources and headers, and check for untracked files before
+building. Run as yourself in Terminal. The following checks need no printer
+or administrator access.
 
 ```sh
-./install.sh
+uname -m
+sw_vers
+/usr/bin/csrutil status
+xcode-select -p
+git status --short --untracked-files=all
+git diff e1427e61f93ff246b45f6a8ea87b089eb99c93b8 HEAD
+make test analyze sanitize fuzz
+/usr/bin/lipo -archs build/rastertod450bt
+/usr/bin/cupstestppd ppd/D450BT.ppd
 ```
 
-Creates a queue named `D450BT` on the CUPS bluetooth backend (the printer
-pairs as `D450BT-Z`; it does not enumerate as a USB device on this Mac even
-when cabled — both USB ports on the unit appear to be power/charge only).
+Expect arm64 locally, SIP enabled, both arm64 and x86_64 in the normal
+build and passing checks. The tests capture TSPL in memory, simulate
+serial I/O and exercise installer functions without running installation.
+Linux needs CUPS 2 development headers (Debian `libcups2-dev` and
+`libcupsimage2-dev`), GCC with `-fanalyzer` or Clang and sanitizer
+runtimes. Sanitizers build for the host and disable miniLZO's unaligned
+access optimizations. `make fuzz` mutates two input seeds 10,000 times each.
+For longer runs use `clang -fsanitize=fuzzer,address,undefined tests/fuzz.c
+-o build/fuzzer` with a local libFuzzer runtime and a raster corpus.
+
+## Optional local installation
+
+Pair only the intended unit. Close other printer apps. Record the current
+queues, confirm no job or other administrator is changing the configuration,
+and identify one exact direct URI by comparing discovery with the verified
+device connected and disconnected. Never guess from list order or name.
+
+```sh
+/usr/bin/lpstat -h localhost -v
+/usr/sbin/lpinfo -h localhost -v
+```
+
+Set `uri` to the exact second field, including any query, in single quotes.
+Choose **one** queue. For a verified D450BT use
+
+```sh
+queue=D450BT
+uri='REPLACE_WITH_VERIFIED_URI'
+./install.sh "$queue" "$uri"
+```
+
+For a separately verified experimental trial only, set
+`queue=WCZ245BT-experimental` instead before running the installer.
+The script checks for a unique direct USB or Bluetooth match, asks you
+to retype the queue name, and uses interactive sudo. It builds afresh in
+private temporary storage and creates a dedicated directory under an
+existing root-owned, non-group/world-writable `/Library/Printers`.
+It gives CUPS a temporary PPD with the absolute filter path. No global
+PPD is installed. An existing destination or driver directory stops setup.
+The final name check and CUPS queue creation are separate operations.
+Keep the checkout private and avoid concurrent administration.
+
+Verify the device URI, driver, disabled sharing and unchanged other queues
+before printing. Check that the installed PPD references the new filter.
+
+```sh
+/usr/bin/lpstat -h localhost -v
+/usr/bin/lpoptions -h localhost -p "$queue"
+/usr/bin/sudo /usr/bin/grep '^\*cupsFilter:' "/etc/cups/ppd/$queue.ppd"
+```
+
+Look for `printer-is-shared=false` or verify sharing is off in System
+Settings. With matching 4×6 stock and a trusted one-page PDF, start with
+one non-sensitive test label. Watch for incorrect feed, orientation and
+darkness. Check physical output before retrying any failed job.
+
+```sh
+/usr/bin/lp -h localhost -d "$queue" -n 1 -o media=w288h432 ./one-page.pdf
+/usr/bin/lpstat -h localhost -o "$queue"
+```
+
+## Removal and partial installations
+
+Set `queue` to the exact name created above. Verify its URI, installed
+PPD filter path and empty job list first. If a queue predates this
+installation, leave it alone. Skip queue removal if creation failed.
+Remove the filter only after confirming it belongs to this installation
+and no remaining queue uses it. If unsure, leave the files in place.
+
+```sh
+/usr/bin/lpstat -h localhost -v "$queue"
+/usr/bin/lpstat -h localhost -o "$queue"
+/usr/bin/sudo /usr/bin/grep -F /Library/Printers/D450BT/rastertod450bt /etc/cups/ppd/*.ppd
+```
+
+Run the following individually after the checks. Stop on any unexpected
+result. The last command only removes an empty directory.
+
+```sh
+/usr/bin/sudo /usr/sbin/lpadmin -h localhost -x "$queue"
+/usr/bin/sudo /bin/rm /Library/Printers/D450BT/rastertod450bt
+/usr/bin/sudo /bin/rmdir /Library/Printers/D450BT
+```
+
+## Input and failure handling
+
+The filter accepts native and swapped CUPS raster v1/v3 and compressed
+v2 with packed, single-channel W (white high) or K (black high) at 1 or
+8 bits, 203 dpi, exact row lengths and PPD dimensions within three pixels
+of point conversion. Limits are 868 × 3047 pixels, 100 pages, 64 MiB of
+decoded rows, 99 copies per page and 16 KiB of option text. The narrow
+reader checks header fields before allocation and rejects incomplete
+PackBits runs. Other raster formats require conversion first.
+
+Pages are validated and compressed individually. Already transmitted bytes
+or earlier pages cannot be recalled. A drain timeout supplies pacing only.
+The default completion check requires a back channel and a `:DONE` reply.
+Rejection, EOF or a deadline without completion fails the job. ACK alone
+means acceptance. Use `WaitForCompletion=0` only if you explicitly accept
+unconfirmed delivery, including for offline capture. A blocked OS write
+or an interrupted Bluetooth link can still leave partial or lost output.
 
 ## Print
 
@@ -52,22 +167,31 @@ Options:
 | `None` | global threshold at 160 (vendor-exact) | ~2 KB | pure text/barcodes |
 | `FloydSteinberg` | error diffusion | ~120 KB | best photo quality |
 
-All three verified printing 4×6 over Bluetooth, including a 121 KB FS
+The original project reported all three printing 4×6 over Bluetooth, including a 121 KB FS
 stream containing an LZO block expanded past the 4096-byte chunk size
-(4116 B) — so there is no firmware stream-size or chunk-size limit.
+(4116 B).
 GrayScale is default because its streams are ~5× smaller (faster
 transfers) and it matches the vendor byte-for-byte.
 
-## Direct protocol testing (no CUPS)
+## Direct protocol testing (optional)
+
+Prefer CUPS. Serial access can hang in the kernel even with nonblocking
+flags. Confirm the exact paired macOS callout path and model independently.
+Use only a dedicated printer port. The tools cannot authenticate the device.
+Use a small test pattern as large uncompressed bitmaps can be lost.
 
 ```sh
-tools/d450_print.py --test                      # geometric test pattern
-tools/d450_print.py --text "HELLO"              # TSPL built-in font
-tools/d450_print.py photo.png --width 100 --height 150
+python3 tools/d450_print.py --model D450BT --port '/dev/cu.REPLACE_ME' --test
 ```
 
-Writes TSPL straight to `/dev/cu.D450BT-Z` in 512-byte chunks (BT SPP drops
-data on large writes).
+Choose exactly one of `--test`, `--text 'HELLO'` or a trusted PNG/JPEG
+(Pillow required). Text accepts 1–128 printable ASCII characters excluding
+double quotes and backslashes. Images are limited to 8 MB and 16 MP and
+must fit the specified label. `tools/bt_send.py` requires the same model
+and port arguments and accepts **arbitrary raw commands** from a file or
+stdin up to 1 MiB. Only use independently reviewed payloads. Both tools
+support the explicit model `WCZ245BT-experimental`. Writes have a 25 s
+idle limit and a 180 s overall budget. Neither tool verifies delivery.
 
 ## Protocol notes
 
@@ -165,11 +289,6 @@ pinpoint any recurrence.
 GPL-2.0 (see `LICENSE`) — required by the vendored
 [miniLZO](https://www.oberhumer.com/opensource/lzo/) in `src/minilzo/`.
 
-### Bluetooth serial caveat
-
-`/dev/cu.D450BT-Z` open() can hang forever in the kernel driver
-(uninterruptible `U` state — unkillable even with SIGKILL; the zombies
-block every later open until reboot). Prefer the CUPS `bluetooth://`
-backend, which uses RFCOMM sockets and reconnects reliably. If using the
-serial port, connect the baseband first (`blueutil --connect
-0a-74-00-13-82-9d`) and only then open the port.
+The four miniLZO 2.10 source files are unchanged from the audited commit
+(previously compared with the nemequ/lzo mirror). The filter uses only
+compression. No runtime dependency downloads or telemetry are needed.
