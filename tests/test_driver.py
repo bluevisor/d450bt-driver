@@ -5,6 +5,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -89,10 +90,19 @@ class Filter(unittest.TestCase):
             self.assertEqual(run(raster(), reply=reply).returncode, 1)
 
     def test_timeout(self):
-        args = ["bash", "-c", 'exec 3< <(sleep 4 2>/dev/null); exec "$@"',
-                "_", os.getenv("FILTER", "build/rastertod450bt"), "1", "tester", "label",
-                "1", "WaitForCompletion=1"]
-        result = subprocess.run(args, input=raster(), capture_output=True, timeout=3)
+        # Keep a silent writer in the parent. A shell helper sleeping in
+        # the background can retain capture descriptors after filter exit.
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as channel, os.fdopen(writer, "wb"), tempfile.NamedTemporaryFile() as job:
+            job.write(raster())
+            job.flush()
+            args = ["bash", "-c", 'exec 3<&0; exec "$@"', "_",
+                    os.getenv("FILTER", "build/rastertod450bt"), "1", "tester",
+                    "label", "1", "WaitForCompletion=1", job.name]
+            start = time.monotonic()
+            result = subprocess.run(args, stdin=channel, capture_output=True, timeout=3)
+            self.assertGreaterEqual(time.monotonic() - start, 0.95)
+        self.assertIn(b"SSSGETPRINTING", result.stdout)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"Completion unconfirmed", result.stderr)
 
