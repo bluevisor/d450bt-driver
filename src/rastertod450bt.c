@@ -301,7 +301,7 @@ main(int argc, char *argv[])
   int page = 0, status = 1;
   unsigned drain_stats[8] = {0};
   cups_option_t *options = NULL;
-  FILE *input = stdin;
+  FILE *job_file = NULL;  /* Only the optional file is owned by this filter. */
   struct sigaction action = {0};
   action.sa_handler = cancel_job;
   sigemptyset(&action.sa_mask);
@@ -350,9 +350,13 @@ main(int argc, char *argv[])
     fputs("ERROR: Invalid options or missing requested back channel\n", stderr);
     goto cleanup;
   }
-  if (argc == 7 && !(input = fopen(argv[6], "rb")))
-    goto cleanup;
-  if (lzo_init() != LZO_E_OK || !start_raster(&raster, input))
+  if (argc == 7)
+  {
+    job_file = fopen(argv[6], "rb");
+    if (!job_file)
+      goto cleanup;
+  }
+  if (lzo_init() != LZO_E_OK || !start_raster(&raster, job_file ? job_file : stdin))
     goto cleanup;
 
   while (!job_canceled && !failed)
@@ -551,8 +555,8 @@ release:
   }
 
 cleanup:
-  if (input && input != stdin)
-    fclose(input);
+  if (job_file)
+    fclose(job_file);
   if (ppd)
     ppdClose(ppd);
   cupsFreeOptions(num_options, options);
