@@ -4,9 +4,10 @@ CUPS raster to TSPL for the 203 dpi D450BT. The reference for regression
 tests is the D450BT filter at `e1427e61f93ff246b45f6a8ea87b089eb99c93b8`.
 Hardware observations below are from the original D450BT project.
 
-**WCZ 245BT is experimental and untested.** The Bluetooth name
-`QR380A-245-2158` and possible PM-245-BT designation establish neither
-model identity nor TSPL, compression, media, or status compatibility.
+**WCZ 245BT printing is experimental and untested.** On macOS 15.8.4
+the Bluetooth backend reported `MDL:PM-245-BT` and `CMD:PT-CBP` for
+`QR380A-245-2158`. Discovery does not establish TSPL, compression,
+media or status compatibility.
 The experimental queue uses exactly the D450BT protocol. Verify the
 physical unit, Bluetooth address, 203 dpi resolution and supported command
 set independently before sending anything. Stop if uncertain.
@@ -56,20 +57,28 @@ device connected and disconnected. Never guess from list order or name.
 
 ```sh
 /usr/bin/lpstat -h localhost -v
-/usr/sbin/lpinfo -h localhost -v
+/usr/sbin/lpinfo --include-schemes bluetooth --timeout 30 -v
 ```
 
-Set `uri` to the exact second field, including any query, in single quotes.
+For USB, replace `bluetooth` with `usb`. Set `uri` to the exact second field, including any query, in single quotes.
 Choose **one** queue. For a verified D450BT use
 
 ```sh
 queue=D450BT
 uri='REPLACE_WITH_VERIFIED_URI'
+./install.sh --check "$queue" "$uri"
+```
+
+The check only verifies local discovery and queue name availability.
+It does not build, request sudo, install or send a job. Once you have
+confirmed protocol compatibility and reviewed the source, install with
+
+```sh
 ./install.sh "$queue" "$uri"
 ```
 
 For a separately verified experimental trial only, set
-`queue=WCZ245BT-experimental` instead before running the installer.
+`queue=WCZ245BT-experimental` instead before both commands.
 The script checks for a unique direct USB or Bluetooth match, asks you
 to retype the queue name, and uses interactive sudo. It builds afresh in
 private temporary storage and creates a dedicated directory under an

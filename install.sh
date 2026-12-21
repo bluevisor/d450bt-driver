@@ -26,8 +26,28 @@ enter_source() {
     esac
 }
 
+# macOS lpinfo can fail with "Bad file descriptor" when given -h.
+# Only use the default scheduler after checking that it is local.
+check_destination() {
+    local server devices
+    server=$(/usr/bin/lpstat -H) || die "Cannot identify CUPS server"
+    case $server in
+        localhost:631|127.0.0.1:631|/private/var/run/cups/cups.sock|/var/run/cups/cups.sock) ;;
+        *) die "Expected the default local CUPS server" ;;
+    esac
+    devices=$(/usr/sbin/lpinfo --include-schemes "${uri%%:*}" --timeout 30 -v) ||
+        die "CUPS discovery failed"
+    unique_device "$uri" <<< "$devices" || die "Device absent or ambiguous"
+    check_queue
+}
+
 main() {
-    [[ $# == 2 ]] || die "Usage: $0 D450BT|WCZ245BT-experimental 'device-uri'"
+    local check_only=0
+    if [[ ${1:-} == --check ]]; then
+        check_only=1
+        shift
+    fi
+    [[ $# == 2 ]] || die "Usage: $0 [--check] D450BT|WCZ245BT-experimental 'device-uri'"
     case $1 in
         D450BT) queue=D450BT ;;
         WCZ245BT-experimental)
@@ -38,6 +58,11 @@ main() {
     uri=$2
     [[ $uri =~ ^(bluetooth|usb)://[a-zA-Z0-9][a-zA-Z0-9._:/%?=+\&-]*$ ]] ||
         die "Expected an explicit Bluetooth or USB URI"
+    if (( check_only )); then
+        check_destination
+        printf 'Unique URI %s, queue name %s available. No changes made.\n' "$uri" "$queue"
+        return 0
+    fi
     [[ $EUID != 0 && -t 0 && -t 1 ]] || die "Run interactively without sudo"
     enter_source "$0"
     [[ -d /Library/Printers && ! -L /Library/Printers ]] ||
@@ -47,9 +72,7 @@ main() {
     (( (8#$mode & 0022) == 0 )) || die "Writable printer directory"
     [[ ! -L ppd && -f ppd/D450BT.ppd && ! -L ppd/D450BT.ppd ]] || die "Unsafe PPD"
     [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
-    devices=$(/usr/sbin/lpinfo -h localhost -v)
-    unique_device "$uri" <<< "$devices" || die "Device absent or ambiguous"
-    check_queue
+    check_destination
 
     umask 077
     stage=$(/usr/bin/mktemp -d /private/tmp/d450bt.XXXXXXXX)

@@ -142,6 +142,37 @@ class Filter(unittest.TestCase):
 
 
 class Installer(unittest.TestCase):
+    def test_discovery_check(self):
+        # Substitute commands in a private copy, never the installed script.
+        script = Path("install.sh").read_text().replace("/usr/bin/lpstat", "mock_stat")
+        script = script.replace("/usr/sbin/lpinfo", "mock_info")
+        mocks = """
+mock_stat() {
+    case "$*" in
+        -H) echo "$SERVER" ;;
+        "-h localhost -v") echo "lpstat: No destinations added." >&2; return 1 ;;
+        "-h localhost -e") return 0 ;;
+        *) return 2 ;;
+    esac
+}
+mock_info() {
+    [[ "$*" == "--include-schemes $SCHEME --timeout 30 -v" ]] || return 2
+    echo "direct $SCHEME://test"
+}
+"""
+        for server, scheme, success in [("localhost:631", "bluetooth", True),
+                                        ("/private/var/run/cups/cups.sock", "usb", True),
+                                        ("remote:631", "bluetooth", False)]:
+            with tempfile.NamedTemporaryFile(mode="w") as copy:
+                copy.write(mocks + script)
+                copy.flush()
+                result = subprocess.run(
+                    ["bash", copy.name, "--check", "WCZ245BT-experimental", scheme + "://test"],
+                    env=dict(os.environ, SERVER=server, SCHEME=scheme),
+                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            self.assertEqual("No changes made" in result.stdout, success)
+
     def test_selection(self):
         for listing, success in [("direct bluetooth://other", False),
                                  ("direct bluetooth://ab\ndirect bluetooth://ab", False),
