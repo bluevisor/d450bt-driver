@@ -33,7 +33,7 @@
  * backend confirms delivery before more data is queued. That is real flow
  * control when the backend implements it, and degrades to time-based
  * pacing (50 ms/slice) when it does not. The experimental WCZ Bluetooth
- * queue can group four slices per drain without changing TSPL framing.
+ * queue defaults to one checked stream write without per-slice drains.
  *
  * Rendering (vendor "ColorOption"):
  *   None          global threshold: black iff gray <= black_levels[BlackLevel-1]
@@ -247,7 +247,7 @@ now_seconds(void)
 /* Keep a sliding window across reads. A rejection overrides DONE in the
  * same response. ACK alone does not establish physical completion. */
 static int
-wait_printer_done(int seconds, int optional)
+wait_printer_done(int seconds, int optional, int passive)
 {
   /* WCZ may print successfully without a status service. Give immediate
    * errors a chance to arrive. Any non-ACK data restores strict handling. */
@@ -258,7 +258,8 @@ wait_printer_done(int seconds, int optional)
   if (!back_channel)
     goto unconfirmed;
   unsigned char window[5] = {0};
-  double next_query = 0;
+  /* Direct WCZ listens for unsolicited status without querying the printer. */
+  double next_query = passive ? deadline : 0;
   /* Bound even a backend continuously sending garbage. */
   for (int polls = 0; polls < 64 * seconds && !failed && !job_canceled; polls++)
   {
@@ -266,7 +267,7 @@ wait_printer_done(int seconds, int optional)
     double limit = optional && !other_bytes ? grace : deadline;
     if (now >= limit)
       goto unconfirmed;
-    if (now >= next_query)
+    if (!passive && now >= next_query)
     {
       cmd("SSSGETPRINTING");
       next_query = now + 1;
@@ -373,9 +374,10 @@ main(int argc, char *argv[])
   const char *uri = getenv("DEVICE_URI");
   int wcz = printer && !strcmp(printer, "WCZ245BT-experimental") &&
             (!uri || !strncmp(uri, "bluetooth://", 12));
-  const char *profile = wcz ? OPT("WCZMode", "Fast") : "Strict";
+  const char *profile = wcz ? OPT("WCZMode", "Direct") : "Strict";
   int fast = !strcasecmp(profile, "Fast");
-  int optional = fast || !strcasecmp(profile, "Standard");
+  int direct = !strcasecmp(profile, "Direct");
+  int optional = direct || fast || !strcasecmp(profile, "Standard");
   const char *tracking = OPT("zeMediaTracking", "Web");
   const char *coloropt = OPT("ColorOption", "GrayScale");
   const char *requested = cupsGetOption("copies", num_options, options);
@@ -561,7 +563,16 @@ main(int argc, char *argv[])
       emit("BITMAP 0,0,%u,%u,4,", row_bytes, height);
 
       double t0 = now_seconds();
-      paced_send(stream, stream_len, drain_stats, fast);
+      if (direct)
+      {
+        /* Leave packet sizing and backpressure to the CUPS backend. */
+        if (failed || job_canceled ||
+            fwrite(stream, 1, stream_len, stdout) != stream_len ||
+            fflush(stdout) || ferror(stdout))
+          failed = 1;
+      }
+      else
+        paced_send(stream, stream_len, drain_stats, fast);
       double elapsed = now_seconds() - t0;
 
       free(stream);
@@ -583,7 +594,7 @@ main(int argc, char *argv[])
       fprintf(stderr, "INFO: Page %d sent (%ux%u px, %.1fx%.1f mm)\n",
               page, width, height, width_mm, height_mm);
 
-      if (wait_secs && !wait_printer_done(wait_secs, optional))
+      if (wait_secs && !wait_printer_done(wait_secs, optional, direct))
       {
         fputs("ERROR: Completion unconfirmed. Check printer before retrying.\n", stderr);
         failed = 1;

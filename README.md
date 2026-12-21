@@ -28,28 +28,37 @@ uri='REPLACE_WITH_VERIFIED_URI'
 ./install.sh --update "$queue" "$uri"
 ```
 
-This is a filter-only upgrade from 50643b1. It needs no connected
+This is a filter-only upgrade from 50643b1 or 9a02334. It needs no connected
 printer. It builds both versions locally, verifies the installed filter
-against the previous build and checks the queue URI and job list before
+against known prior builds and checks the queue URI and job list before
 replacing the binary. It leaves the PPD, queue and sharing settings intact.
 If the byte comparison fails, stop and check the source and toolchain.
-To undo the update from the same checkout with the queue empty, use
+To restore the original 50643b1 filter with the queue empty, use
 `./install.sh --rollback "$queue" "$uri"`. A source ZIP lacks the prior
-Git object needed for these two commands.
+Git history needed for these two commands.
 
 Only the exact scheduler queue `WCZ245BT-experimental` selects the new
 profile. A known non-Bluetooth URI disables it. The profile applies even
-when CUPS omits the device URI. Select a per-job alternative with
-`lp -o WCZMode=Standard` or `lp -o WCZMode=Strict` alongside your usual
-destination and file arguments.
+when CUPS omits the device URI. Direct hands the compressed bitmap to
+CUPS in one checked write and listens for unsolicited status. It sends
+no `SSSGETPRINTING` queries. CUPS and Bluetooth may split the write.
+
+This follows the model 100 transfer behavior observed by static inspection
+of the PM-245-BT profile in LabelPrinter 2.19.0.001. It keeps our existing
+rendering and page settings. An unpaced transfer could overrun a printer
+buffer. For the next needed label, check time to first movement, complete
+output and queue exit. If output is incomplete, check the printer and
+queue before trying a paced mode. Add `-o WCZMode=Fast` or
+`-o WCZMode=Standard` to a future `lp` command for this queue.
 
 | WCZMode | Bytes per drain | Drain timeout | Completion policy |
 |---|---:|---:|---|
-| Fast (WCZ default) | 128 | 20 ms | Allow silence or ACK only |
+| Direct (WCZ default) | No drains | — | Passive, allow silence or ACK only |
+| Fast | 128 | 20 ms | Allow silence or ACK only |
 | Standard | 32 | 50 ms | Allow silence or ACK only |
 | Strict | 32 | 50 ms | Require DONE, as on D450BT |
 
-Fast and Standard wait up to two seconds for initial replies, capped by
+Direct, Fast and Standard wait up to two seconds for initial replies, capped by
 `WaitForCompletion`. With silence, EOF or only acknowledgement frames,
 CUPS can finish the job **without proof of physical printing**. Missing
 back channels behave the same way. Late errors and silent data loss may go
@@ -344,7 +353,7 @@ flow control when supported and degrades to 50 ms/slice pacing when not.
   = soft reset. Binary query `1F 11 2F` → records `1A 1D 00` (free) /
   `1A 1D 01` (busy) (used by the vendor filter's `waitPrinter()` — dead
   code in the macOS build).
-- Our filter polls `SSSGETPRINTING` after `PRINT` (option
+- Except in WCZ Direct mode, our filter polls `SSSGETPRINTING` after `PRINT` (option
   `WaitForCompletion`) and logs ACK/NACK frames to the job log.
 
 ### Large-job failure over Bluetooth (history — resolved)

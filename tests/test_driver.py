@@ -26,6 +26,13 @@ def raster(fields=None, pixels=None, sync=b"3SaR"):
     return sync + header + (pixels if pixels is not None else bytes(range(28)) * 28)
 
 
+def label_raster():
+    # Synthetic 4 x 6 inch label at 203 dpi.
+    pixels = 812 * 1218
+    return raster({24: 288, 25: 432, 29: 812, 30: 1218, 34: 812},
+                  (bytes(range(256)) * ((pixels + 255) // 256))[:pixels])
+
+
 def run(data, options="", copies="1", reply=None, stdout=subprocess.PIPE):
     wait = "0" if reply is None else "2"
     args = [os.getenv("FILTER", "build/rastertod450bt"), "1", "tester", "label",
@@ -105,20 +112,28 @@ class Filter(unittest.TestCase):
     def test_wcz_drain(self):
         # A 46-byte framed stream fits one WCZ slice. Preload a CUPS
         # side-channel response, so no timing or printer is involved.
-        for status in [1, 2]:  # OK, IO_ERROR
+        for status in [None, 1, 2]:  # Direct, Fast OK, Fast IO_ERROR
             backend, channel = socket.socketpair()
             with backend, channel, tempfile.NamedTemporaryFile() as job:
                 job.write(raster())
                 job.flush()
-                backend.sendall(bytes([2, status, 0, 0]))
+                options = "WaitForCompletion=0"
+                if status:
+                    options += " WCZMode=Fast"
+                    backend.sendall(bytes([2, status, 0, 0]))
                 args = ["bash", "-c", 'exec 4<&0; exec "$@"', "_",
                         os.getenv("FILTER", "build/rastertod450bt"), "1", "tester",
-                        "label", "1", "WaitForCompletion=0", job.name]
+                        "label", "1", options, job.name]
                 result = subprocess.run(args, stdin=channel, capture_output=True, timeout=3,
                                         env=dict(os.environ, PRINTER="WCZ245BT-experimental",
                                                  DEVICE_URI="bluetooth://test", PPD="ppd/D450BT.ppd"))
                 channel.close()
                 backend.settimeout(1)
+                if status is None:
+                    self.assertEqual(backend.recv(1), b"")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, run(raster()).stdout)
+                    continue
                 self.assertEqual(backend.recv(128), bytes([2, 0, 0, 0]))
                 self.assertEqual(backend.recv(1), b"")
                 self.assertEqual(result.returncode, status - 1, result.stderr)
@@ -128,10 +143,10 @@ class Filter(unittest.TestCase):
         data = raster()
         baseline = run(data)
         for printer, uri, mode, size in [
-            ("WCZ245BT-experimental", "bluetooth://test", "", 128),
+            ("WCZ245BT-experimental", "bluetooth://test", "WCZMode=Fast", 128),
             ("WCZ245BT-experimental", "bluetooth://test", "WCZMode=Standard", 32),
-            ("WCZ245BT-experimental", "usb://test", "", 32),
-            ("D450BT", "bluetooth://test", "WCZMode=Fast", 32),
+            ("WCZ245BT-experimental", "usb://test", "WCZMode=Direct", 32),
+            ("D450BT", "bluetooth://test", "WCZMode=Direct", 32),
         ]:
             with patch.dict(os.environ, PRINTER=printer, DEVICE_URI=uri):
                 result = run(data, mode)
@@ -154,6 +169,35 @@ class Filter(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"Physical completion unknown", result.stderr)
         self.assertEqual(result.stdout.count(b"PRINT 1,1"), 1)
+        self.assertNotIn(b"SSSGETPRINTING", result.stdout)
+
+    def test_wcz_label(self):
+        data = label_raster()
+        with patch.dict(os.environ, PRINTER="D450BT"):
+            os.environ.pop("DEVICE_URI", None)
+            baseline = run(data, reply=":DONE")
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertTrue(baseline.stdout.endswith(b"SSSGETPRINTING\r\n"))
+        with patch.dict(os.environ, PRINTER="WCZ245BT-experimental", DEVICE_URI="bluetooth://test"):
+            result = run(data, reply=":DONE")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, baseline.stdout[:-len(b"SSSGETPRINTING\r\n")])
+        self.assertNotIn(b"pacing ", result.stderr)
+
+    @patch.dict(os.environ, PRINTER="WCZ245BT-experimental", DEVICE_URI="bluetooth://test")
+    def test_wcz_short_write(self):
+        # Limit only the child output file, allowing the header and part
+        # of the compressed image. Ignore SIGXFSZ so fwrite reports failure.
+        args = ["bash", "-c", """trap '' XFSZ && ulimit -f 1 && exec "$@" """, "_",
+                os.getenv("FILTER", "build/rastertod450bt"), "1", "tester",
+                "label", "1", "WaitForCompletion=0"]
+        with tempfile.TemporaryFile() as out:
+            result = subprocess.run(args, input=label_raster(), stdout=out,
+                                    stderr=subprocess.PIPE, timeout=5)
+            out.seek(0)
+            self.assertIn(b"BITMAP ", out.read())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(b"Page 1 sent", result.stderr)
 
     def test_timeout(self):
         # Keep a silent writer in the parent. A shell helper sleeping in
@@ -281,9 +325,18 @@ mock_lpstat() {
     esac
 }
 mock_info() { echo "direct bluetooth://test"; }
-mock_git() { echo e30d2ce010c163bd8416273064f5bad76629f09d; }
+mock_git() {
+    if [[ $1 == hash-object ]]; then cat "$3"; else echo "$4"; fi
+}
 mock_build() {
-    if [[ -d $stage/old ]]; then printf original > "$stage/old/filter"; return; fi
+    if [[ -d $stage/old ]]; then
+        case $(cat "$stage/old/rastertod450bt.c") in
+            e30d2ce010c163bd8416273064f5bad76629f09d) printf original > "$stage/old/filter" ;;
+            38af9080dfac882446943f1a6047138c113e62fb) printf fast > "$stage/old/filter" ;;
+            *) return 1 ;;
+        esac
+        return
+    fi
     printf reviewed > "$stage/filter"
     mkdir "$stage/compiler-cache"
     ln -s "$ROOT/ppd" "$stage/link"
@@ -310,6 +363,7 @@ mock_sudo() {
             queue = "WCZ245BT-experimental"
             for mode, before, after, uri, jobs in [
                 ("--update", b"original", b"reviewed", "test", ""),
+                ("--update", b"fast", b"reviewed", "test", ""),
                 ("--rollback", b"reviewed", b"original", "test", ""),
                 ("--update", b"original", None, "other", ""),
                 ("--update", b"original", None, "test", "stopped job"),

@@ -46,7 +46,7 @@ check_destination() {
     check_queue
 }
 
-verify_filter() {
+check_filter_paths() {
     [[ -d $driver && ! -L $driver && -f $filter && ! -L $filter ]] ||
         die "Expected a real driver directory and regular filter"
     local path
@@ -54,6 +54,10 @@ verify_filter() {
         [[ $(/usr/bin/stat -f '%u:%g:%Lp' "$path") == 0:0:755 ]] ||
             die "Expected root:wheel and mode 755 on $path"
     done
+}
+
+verify_filter() {
+    check_filter_paths
     /usr/bin/cmp -s "$1" "$filter" ||
         die "Installed filter differs from the expected build. Stop and check the installation."
 }
@@ -67,12 +71,8 @@ check_existing() {
     [[ -z $jobs ]] || die "Clear the WCZ queue before updating. Do not retry printed jobs."
 }
 
-change_filter() {
-    # Rebuild the exact pre-update source shipped at 50643b1 from local Git.
-    # Both builds use the same reviewed, unchanged raster header and miniLZO.
-    local old=e30d2ce010c163bd8416273064f5bad76629f09d
-    local expected=$stage/old/filter replacement=$stage/filter
-    /bin/mkdir "$stage/old"
+build_prior_filter() {
+    local old=$1
     GIT_NO_LAZY_FETCH=1 /usr/bin/git --no-replace-objects cat-file blob "$old" > "$stage/old/rastertod450bt.c" ||
         die "Need the original Git checkout with the prior filter source"
     [[ $(/usr/bin/git hash-object --no-filters "$stage/old/rastertod450bt.c") == "$old" ]] ||
@@ -80,11 +80,22 @@ change_filter() {
     /usr/bin/env -i PATH="$PATH" TMPDIR="$stage" /usr/bin/clang -O2 -Wall \
         -Wno-deprecated-declarations -arch arm64 -arch x86_64 -o "$stage/old/filter" \
         -Isrc "$stage/old/rastertod450bt.c" src/minilzo/minilzo.c -lcups -lcupsimage -lm
+}
+
+change_filter() {
+    # Both pinned Git blobs use the same raster header and miniLZO.
+    local expected=$stage/old/filter replacement=$stage/filter
+    check_filter_paths
+    /bin/mkdir "$stage/old"
+    build_prior_filter e30d2ce010c163bd8416273064f5bad76629f09d # 50643b1
     if [[ $change == --rollback ]]; then
         expected=$stage/filter
         replacement=$stage/old/filter
     else
-        echo "Fast WCZ mode allows unconfirmed delivery on silence or ACK alone."
+        if ! /usr/bin/cmp -s "$expected" "$filter"; then
+            build_prior_filter 38af9080dfac882446943f1a6047138c113e62fb # 9a02334
+        fi
+        echo "Direct WCZ mode sends without pacing and allows unconfirmed delivery on silence or ACK alone."
     fi
     verify_filter "$expected"
     printf '%s filter for %s on %s? Type the queue name to proceed: ' "$change" "$queue" "$uri"
