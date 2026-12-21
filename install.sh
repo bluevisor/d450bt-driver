@@ -32,7 +32,8 @@ check_destination() {
     local server devices
     server=$(/usr/bin/lpstat -H) || die "Cannot identify CUPS server"
     case $server in
-        localhost:631|127.0.0.1:631|/private/var/run/cups/cups.sock|/var/run/cups/cups.sock) ;;
+        localhost:631|127.0.0.1:631|/private/var/run/cupsd|/var/run/cupsd) ;;
+        /private/var/run/cups/cups.sock|/var/run/cups/cups.sock) ;;
         *) die "Expected the default local CUPS server" ;;
     esac
     devices=$(/usr/sbin/lpinfo --include-schemes "${uri%%:*}" --timeout 30 -v) ||
@@ -97,7 +98,12 @@ main() {
 check_queue() {
     local names configured
     configured=$(/usr/bin/lpstat -h localhost -v 2>&1) || {
-        [[ $configured == "lpstat: No destinations added." ]] || die "Cannot query local queues"
+        # Apple CUPS may use the system language even with LC_ALL=C.
+        # Accept only known empty-list diagnostics. Still require -e below.
+        case $configured in
+            "lpstat: No destinations added."|"lpstat: 沒有加入目標。") configured= ;;
+            *) die "Cannot query local queues" ;;
+        esac
     }
     names=$(/usr/bin/lpstat -h localhost -e) || die "Cannot list destinations"
     reject_existing "$configured" "$names"

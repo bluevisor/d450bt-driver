@@ -150,8 +150,8 @@ class Installer(unittest.TestCase):
 mock_stat() {
     case "$*" in
         -H) echo "$SERVER" ;;
-        "-h localhost -v") echo "lpstat: No destinations added." >&2; return 1 ;;
-        "-h localhost -e") return 0 ;;
+        "-h localhost -v") echo "$DIAGNOSTIC" >&2; return 1 ;;
+        "-h localhost -e") echo "$DESTINATIONS"; return "$LIST_STATUS" ;;
         *) return 2 ;;
     esac
 }
@@ -160,15 +160,26 @@ mock_info() {
     echo "direct $SCHEME://test"
 }
 """
-        for server, scheme, success in [("localhost:631", "bluetooth", True),
-                                        ("/private/var/run/cups/cups.sock", "usb", True),
-                                        ("remote:631", "bluetooth", False)]:
+        empty = "lpstat: No destinations added."
+        localized = "lpstat: 沒有加入目標。"
+        mac = "/private/var/run/cupsd"
+        for server, scheme, message, names, status, success in [
+            ("localhost:631", "bluetooth", empty, "", 0, True),
+            ("/private/var/run/cups/cups.sock", "usb", empty, "", 0, True),
+            (mac, "bluetooth", localized, "Lexmark_MC3224dwe", 0, True),
+            (mac, "bluetooth", localized, "wcz245bt-experimental", 0, False),
+            (mac, "bluetooth", localized, "", 1, False),
+            (mac, "bluetooth", "lpstat: Bad file descriptor", "", 0, False),
+            (mac + ".other", "bluetooth", localized, "", 0, False),
+            ("remote:631", "bluetooth", empty, "", 0, False),
+        ]:
             with tempfile.NamedTemporaryFile(mode="w") as copy:
                 copy.write(mocks + script)
                 copy.flush()
                 result = subprocess.run(
                     ["bash", copy.name, "--check", "WCZ245BT-experimental", scheme + "://test"],
-                    env=dict(os.environ, SERVER=server, SCHEME=scheme),
+                    env=dict(os.environ, SERVER=server, SCHEME=scheme, DIAGNOSTIC=message,
+                             DESTINATIONS=names, LIST_STATUS=str(status)),
                     capture_output=True, text=True)
             self.assertEqual(result.returncode == 0, success, result.stderr)
             self.assertEqual("No changes made" in result.stdout, success)
