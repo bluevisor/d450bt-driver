@@ -29,7 +29,7 @@ enter_source() {
 # macOS lpinfo can fail with "Bad file descriptor" when given -h.
 # Only use the default scheduler after checking that it is local.
 check_destination() {
-    local server devices
+    local devices
     server=$(/usr/bin/lpstat -H) || die "Cannot identify CUPS server"
     case $server in
         localhost:631|127.0.0.1:631|/private/var/run/cupsd|/var/run/cupsd) ;;
@@ -55,7 +55,7 @@ verify_filter() {
 }
 
 main() {
-    local check_only=0 resume=0
+    local check_only=0 resume=0 server
     case ${1:-} in
         --check) check_only=1; shift ;;
         --resume) resume=1; shift ;;
@@ -90,9 +90,18 @@ main() {
     echo "Checking device and queue availability..."
     check_destination
 
+    # A forced TCP connection can prompt for a separate CUPS root password.
+    # Only administer the verified local Unix socket, never fall back to TCP.
+    [[ $server == /* ]] || die "Queue creation needs the local CUPS socket (lpstat -H)"
+
     umask 077
     stage=$(/usr/bin/mktemp -d /private/tmp/d450bt.XXXXXXXX)
-    trap '/bin/rm -f "$stage/filter" "$stage/driver.ppd"; /bin/rmdir "$stage"' EXIT
+    readonly stage
+    # Clang can leave additional files in TMPDIR. Remove only our own
+    # mktemp directory, without sudo, including on an lpadmin failure.
+    [[ $stage == /private/tmp/d450bt.???????? && -d $stage && -O $stage && ! -L $stage ]] ||
+        die "Unexpected temporary directory"
+    trap '/bin/rm -rf "$stage"' EXIT
     /usr/bin/env -i PATH="$PATH" TMPDIR="$stage" /usr/bin/clang -O2 -Wall \
         -Wno-deprecated-declarations -arch arm64 -arch x86_64 -o "$stage/filter" \
         src/rastertod450bt.c src/minilzo/minilzo.c -lcups -lcupsimage -lm
@@ -116,15 +125,16 @@ main() {
     echo "Rechecking local destinations..."
     check_queue
     verify_filter
-    echo "Creating the unshared CUPS queue..."
-    /usr/bin/sudo /usr/sbin/lpadmin -h localhost -p "$queue" -E -v "$uri" \
+    echo "Creating the unshared CUPS queue via $server..."
+    echo "If CUPS asks for a root password, cancel with Ctrl+C."
+    /usr/bin/sudo /usr/sbin/lpadmin -h "$server" -p "$queue" -E -v "$uri" \
         -P "$stage/driver.ppd" -o printer-is-shared=false
-    /usr/bin/lpstat -h localhost -v "$queue"
+    /usr/bin/lpstat -h "$server" -v "$queue"
 }
 
 check_queue() {
     local names configured
-    configured=$(/usr/bin/lpstat -h localhost -v 2>&1) || {
+    configured=$(/usr/bin/lpstat -h "$server" -v 2>&1) || {
         # Apple CUPS may use the system language even with LC_ALL=C.
         # Accept only known empty-list diagnostics. Still require -e below.
         case $configured in
@@ -132,7 +142,7 @@ check_queue() {
             *) die "Cannot query local queues" ;;
         esac
     }
-    names=$(/usr/bin/lpstat -h localhost -e) || die "Cannot list destinations"
+    names=$(/usr/bin/lpstat -h "$server" -e) || die "Cannot list destinations"
     reject_existing "$configured" "$names"
 }
 

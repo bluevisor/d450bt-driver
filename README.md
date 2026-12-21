@@ -50,13 +50,14 @@ For longer runs use `clang -fsanitize=fuzzer,address,undefined tests/fuzz.c
 
 ## Optional local installation
 
-Pair only the intended unit. Close other printer apps. Record the current
+Pair only the intended unit. Close other printer apps. Check that `lpstat -H` reports the local CUPS socket. The examples below
+assume `/private/var/run/cupsd`. Record the current
 queues, confirm no job or other administrator is changing the configuration,
 and identify one exact direct URI by comparing discovery with the verified
 device connected and disconnected. Never guess from list order or name.
 
 ```sh
-/usr/bin/lpstat -h localhost -v
+/usr/bin/lpstat -h /private/var/run/cupsd -v
 /usr/sbin/lpinfo --include-schemes bluetooth --timeout 30 -v
 ```
 
@@ -92,8 +93,8 @@ Verify the device URI, driver, disabled sharing and unchanged other queues
 before printing. Check that the installed PPD references the new filter.
 
 ```sh
-/usr/bin/lpstat -h localhost -v
-/usr/bin/lpoptions -h localhost -p "$queue"
+/usr/bin/lpstat -h /private/var/run/cupsd -v
+/usr/bin/lpoptions -h /private/var/run/cupsd -p "$queue"
 /usr/bin/sudo /usr/bin/grep '^\*cupsFilter:' "/etc/cups/ppd/$queue.ppd"
 ```
 
@@ -103,9 +104,15 @@ one non-sensitive test label. Watch for incorrect feed, orientation and
 darkness. Check physical output before retrying any failed job.
 
 ```sh
-/usr/bin/lp -h localhost -d "$queue" -n 1 -o media=w288h432 ./one-page.pdf
-/usr/bin/lpstat -h localhost -o "$queue"
+/usr/bin/lp -h /private/var/run/cupsd -d "$queue" -n 1 -o media=w288h432 ./one-page.pdf
+/usr/bin/lpstat -h /private/var/run/cupsd -o "$queue"
 ```
+
+Queue administration uses the local Unix socket reported by `lpstat -H`.
+A TCP connection to localhost can prompt separately for a CUPS root
+password after sudo succeeds. Cancel that prompt with Ctrl+C. Keep the
+root account and CUPS authentication policy unchanged. The legacy driver
+deprecation warning alone does not indicate failure.
 
 ## Interrupted installation
 
@@ -127,8 +134,8 @@ Remove the filter only after confirming it belongs to this installation
 and no remaining queue uses it. If unsure, leave the files in place.
 
 ```sh
-/usr/bin/lpstat -h localhost -v "$queue"
-/usr/bin/lpstat -h localhost -o "$queue"
+/usr/bin/lpstat -h /private/var/run/cupsd -v "$queue"
+/usr/bin/lpstat -h /private/var/run/cupsd -o "$queue"
 /usr/bin/sudo /usr/bin/grep -F /Library/Printers/D450BT/rastertod450bt /etc/cups/ppd/*.ppd
 ```
 
@@ -136,7 +143,7 @@ Run the following individually after the checks. Stop on any unexpected
 result. The last command only removes an empty directory.
 
 ```sh
-/usr/bin/sudo /usr/sbin/lpadmin -h localhost -x "$queue"
+/usr/bin/sudo /usr/sbin/lpadmin -h /private/var/run/cupsd -x "$queue"
 /usr/bin/sudo /bin/rm /Library/Printers/D450BT/rastertod450bt
 /usr/bin/sudo /bin/rmdir /Library/Printers/D450BT
 ```

@@ -150,8 +150,8 @@ class Installer(unittest.TestCase):
 mock_stat() {
     case "$*" in
         -H) echo "$SERVER" ;;
-        "-h localhost -v") echo "$DIAGNOSTIC" >&2; return 1 ;;
-        "-h localhost -e") echo "$DESTINATIONS"; return "$LIST_STATUS" ;;
+        "-h $SERVER -v") echo "$DIAGNOSTIC" >&2; return 1 ;;
+        "-h $SERVER -e") echo "$DESTINATIONS"; return "$LIST_STATUS" ;;
         *) return 2 ;;
     esac
 }
@@ -206,14 +206,25 @@ mock_stat() {
 }
 mock_lpstat() {
     if [[ $1 == -H ]]; then echo /private/var/run/cupsd; return; fi
+    [[ $1 == -h && $2 == /private/var/run/cupsd ]] || return 2
     case "$3" in
         -e) echo "$EXISTING" ;;
         -v) return 0 ;;
     esac
 }
 mock_info() { echo "direct bluetooth://test"; }
-mock_build() { printf reviewed > "$stage/filter"; }
-mock_sudo() { echo "$*" >> "$ROOT/log"; }
+mock_build() {
+    printf reviewed > "$stage/filter"
+    mkdir "$stage/compiler-cache"
+    ln -s "$ROOT/ppd" "$stage/link"
+}
+mock_sudo() {
+    echo "$*" >> "$ROOT/log"
+    if [[ $1 == /usr/sbin/lpadmin && $DENY == yes ]]; then
+        echo "lpadmin: Unauthorized" >&2
+        return 1
+    fi
+}
 """
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -243,14 +254,24 @@ mock_sudo() { echo "$*" >> "$ROOT/log"; }
                 result = subprocess.run(
                     ["bash", copy, *mode.split(), "D450BT", "bluetooth://test"],
                     input="D450BT\n", text=True, capture_output=True,
-                    env=dict(os.environ, ROOT=folder, META=meta, EXISTING=existing))
+                    env=dict(os.environ, ROOT=folder, META=meta, EXISTING=existing, DENY="no"))
                 self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(list(root.glob("d450bt.*")), [])
+                self.assertTrue((root / "ppd/D450BT.ppd").is_file())
                 calls = log.read_text().splitlines()
                 if success:
                     self.assertEqual(len(calls), 2)
                     self.assertEqual(calls[0], "-v")
-                    self.assertTrue(calls[1].startswith("/usr/sbin/lpadmin -h localhost -p D450BT "))
+                    self.assertTrue(calls[1].startswith("/usr/sbin/lpadmin -h /private/var/run/cupsd -p D450BT "))
                     self.assertIn("printer-is-shared=false", calls[1])
+                    denied = subprocess.run(
+                        result.args, input="D450BT\n", text=True, capture_output=True,
+                        env=dict(os.environ, ROOT=folder, META=meta, EXISTING=existing, DENY="yes"))
+                    self.assertEqual(denied.returncode, 1)
+                    self.assertIn("Unauthorized", denied.stderr)
+                    self.assertEqual(list(root.glob("d450bt.*")), [])
+                    self.assertEqual(target.read_bytes(), data)
+                    self.assertEqual(len(log.read_text().splitlines()), 4)
                 else:
                     self.assertEqual(calls, [])
 
