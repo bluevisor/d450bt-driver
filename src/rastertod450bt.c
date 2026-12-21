@@ -32,7 +32,8 @@
  * CUPS_SC_CMD_DRAIN_OUTPUT side-channel request (50 ms timeout) so the
  * backend confirms delivery before more data is queued. That is real flow
  * control when the backend implements it, and degrades to time-based
- * pacing (50 ms/slice) when it does not.
+ * pacing (50 ms/slice) when it does not. The experimental WCZ Bluetooth
+ * queue can group four slices per drain without changing TSPL framing.
  *
  * Rendering (vendor "ColorOption"):
  *   None          global threshold: black iff gray <= black_levels[BlackLevel-1]
@@ -69,7 +70,9 @@
 #define LZO_CHUNK_MAX (LZO_CHUNK + LZO_CHUNK / 16 + 64 + 3)
 
 #define PACE_SLICE   32
-#define PACE_TIMEOUT 0.05
+#define PACE_US      50000
+#define WCZ_SLICE    128
+#define WCZ_US       20000
 
 /* Standard Bayer 8x8 index matrix, exactly as embedded in the vendor filter.
  * Threshold = 4 * cell (0..252). */
@@ -119,11 +122,16 @@ emit(const char *fmt, ...)
 #define cmd(format, ...) emit(format EOL, ##__VA_ARGS__)
 
 static void
-paced_send(const unsigned char *buf, size_t len, unsigned drain_stats[8])
+paced_send(const unsigned char *buf, size_t len, unsigned drain_stats[8],
+           int fast)
 {
-  for (size_t off = 0; off < len && !job_canceled && !failed; off += PACE_SLICE)
+  const size_t slice = fast ? WCZ_SLICE : PACE_SLICE;
+  const unsigned delay = fast ? WCZ_US : PACE_US;
+  fprintf(stderr, "DEBUG: pacing %zu bytes, %u ms per drain, %zu slices\n",
+          slice, delay / 1000, (len + slice - 1) / slice);
+  for (size_t off = 0; off < len && !job_canceled && !failed; off += slice)
   {
-    size_t n = len - off < PACE_SLICE ? len - off : PACE_SLICE;
+    size_t n = len - off < slice ? len - off : slice;
     if (fwrite(buf + off, 1, n, stdout) != n || fflush(stdout) || ferror(stdout))
     {
       failed = 1;
@@ -132,18 +140,18 @@ paced_send(const unsigned char *buf, size_t len, unsigned drain_stats[8])
     if (!side_channel)
     {
       if (getenv("DEVICE_URI"))
-        usleep(50000);
+        usleep(delay);
       continue;
     }
     char data[1];
     int length = 0;
     cups_sc_status_t st = cupsSideChannelDoRequest(CUPS_SC_CMD_DRAIN_OUTPUT,
-                                                   data, &length, PACE_TIMEOUT);
+                                                   data, &length, delay / 1e6);
     if ((unsigned)st < 8)
       drain_stats[st]++;
     if (st == CUPS_SC_STATUS_NOT_IMPLEMENTED)
     {
-      usleep(50000);
+      usleep(delay);
       side_channel = 0;
     }
     else if (st != CUPS_SC_STATUS_OK && st != CUPS_SC_STATUS_TIMEOUT)
@@ -239,19 +247,25 @@ now_seconds(void)
 /* Keep a sliding window across reads. A rejection overrides DONE in the
  * same response. ACK alone does not establish physical completion. */
 static int
-wait_printer_done(int seconds)
+wait_printer_done(int seconds, int optional)
 {
+  /* WCZ may print successfully without a status service. Give immediate
+   * errors a chance to arrive. Any non-ACK data restores strict handling. */
+  double start = now_seconds();
+  double deadline = start + seconds;
+  double grace = fmin(deadline, start + 2);
+  int ack = 0, other_bytes = 0;
   if (!back_channel)
-    return 0;
-  double deadline = now_seconds() + seconds;
+    goto unconfirmed;
   unsigned char window[5] = {0};
   double next_query = 0;
   /* Bound even a backend continuously sending garbage. */
   for (int polls = 0; polls < 64 * seconds && !failed && !job_canceled; polls++)
   {
     double now = now_seconds();
-    if (now >= deadline)
-      break;
+    double limit = optional && !other_bytes ? grace : deadline;
+    if (now >= limit)
+      goto unconfirmed;
     if (now >= next_query)
     {
       cmd("SSSGETPRINTING");
@@ -262,16 +276,20 @@ wait_printer_done(int seconds)
     /* Some CUPS versions read even when select times out. Poll the
      * dedicated CUPS back-channel pipe directly before reading. */
     struct pollfd channel = {3, POLLIN, 0};
-    int ms = (int)ceil((fmin(next_query, deadline) - now) * 1000);
+    int ms = (int)ceil((fmin(next_query, limit) - now) * 1000);
     int ready = poll(&channel, 1, ms);
     if (!ready || (ready < 0 && errno == EINTR))
       continue;
-    if (ready < 0 || !(channel.revents & POLLIN))
+    if (ready < 0 || (channel.revents & (POLLERR | POLLNVAL)))
       return 0;
+    if (!(channel.revents & POLLIN))
+      goto unconfirmed;
     unsigned char buf[64];
     ssize_t n = read(channel.fd, buf, sizeof(buf));
-    if (n <= 0)
+    if (n < 0)
       return 0;
+    if (!n)
+      goto unconfirmed;
     int done = 0;
     for (ssize_t i = 0; i < n; i++)
     {
@@ -282,15 +300,30 @@ wait_printer_done(int seconds)
         fputs("ERROR: Printer rejected job\n", stderr);
         return 0;
       }
+      if (buf[i] != '\r' && buf[i] != '\n')
+        other_bytes++;
       if (!memcmp(window + 2, "\x7e\x01\x7e", 3))
+      {
         fputs("DEBUG: Printer ACK\n", stderr);
+        ack = 1;
+        /* Only a complete ACK by itself permits the short grace period. */
+        if (other_bytes == 3)
+          other_bytes = 0;
+      }
       if (!memcmp(window, ":DONE", 5))
         done = 1;
     }
     if (done)
       return 1;
   }
-  return 0;
+  return 0;  /* Poll limit or cancellation. */
+
+unconfirmed:
+  if (!optional || failed || job_canceled || other_bytes)
+    return 0;
+  fprintf(stderr, "INFO: WCZ page sent (%s). Physical completion unknown.\n",
+          ack ? "ACK only" : "no status");
+  return 1;
 }
 
 int
@@ -334,13 +367,23 @@ main(int argc, char *argv[])
   int black_idx = number(OPT("BlackLevel", "2"), 1, 8);
   int rotate = number(OPT("Rotate", "0"), 0, 180);
   int wait_secs = number(OPT("WaitForCompletion", "60"), 0, 180);
+  /* PRINTER is set by the scheduler, not a job option. Never infer WCZ
+   * from a Bluetooth URI alone. Some CUPS versions omit DEVICE_URI. */
+  const char *printer = getenv("PRINTER");
+  const char *uri = getenv("DEVICE_URI");
+  int wcz = printer && !strcmp(printer, "WCZ245BT-experimental") &&
+            (!uri || !strncmp(uri, "bluetooth://", 12));
+  const char *profile = wcz ? OPT("WCZMode", "Fast") : "Strict";
+  int fast = !strcasecmp(profile, "Fast");
+  int optional = fast || !strcasecmp(profile, "Standard");
   const char *tracking = OPT("zeMediaTracking", "Web");
   const char *coloropt = OPT("ColorOption", "GrayScale");
   const char *requested = cupsGetOption("copies", num_options, options);
   if ((requested && number(requested, 1, 99) < 1) ||
       copies < 1 || density < 0 || speed < 0 || gap_mm < 0 || gap_off < 0 ||
       gray_idx < 1 || black_idx < 1 || (rotate != 0 && rotate != 180) ||
-      wait_secs < 0 || (wait_secs && !back_channel) ||
+      wait_secs < 0 || (wait_secs && !back_channel && !optional) ||
+      (!optional && strcasecmp(profile, "Strict")) ||
       (strcasecmp(tracking, "Web") && strcasecmp(tracking, "Gap") &&
        strcasecmp(tracking, "Continuous") && strcasecmp(tracking, "Mark") &&
        strcasecmp(tracking, "BLine")) ||
@@ -518,7 +561,7 @@ main(int argc, char *argv[])
       emit("BITMAP 0,0,%u,%u,4,", row_bytes, height);
 
       double t0 = now_seconds();
-      paced_send(stream, stream_len, drain_stats);
+      paced_send(stream, stream_len, drain_stats, fast);
       double elapsed = now_seconds() - t0;
 
       free(stream);
@@ -540,7 +583,7 @@ main(int argc, char *argv[])
       fprintf(stderr, "INFO: Page %d sent (%ux%u px, %.1fx%.1f mm)\n",
               page, width, height, width_mm, height_mm);
 
-      if (wait_secs && !wait_printer_done(wait_secs))
+      if (wait_secs && !wait_printer_done(wait_secs, optional))
       {
         fputs("ERROR: Completion unconfirmed. Check printer before retrying.\n", stderr);
         failed = 1;

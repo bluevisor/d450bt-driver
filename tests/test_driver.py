@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -88,6 +89,71 @@ class Filter(unittest.TestCase):
         self.assertEqual(run(raster(), reply="a" * 63 + r"\x7e\x00\x7e:DONE").returncode, 1)
         for reply in [r"\x7e\x00\x7e:DONE", ":DOING", ""]:
             self.assertEqual(run(raster(), reply=reply).returncode, 1)
+
+    @patch.dict(os.environ, PRINTER="WCZ245BT-experimental", DEVICE_URI="bluetooth://test")
+    def test_wcz_status(self):
+        for reply in ["", r"\x7e\x01\x7e", r"\x7e\x01\x7e" * 2, ":DONE"]:
+            result = run(raster(), reply=reply)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(b"Physical completion unknown" in result.stderr, reply != ":DONE")
+        for reply in [":PAUSE", ":DOING", "garbage", r"\x7e\x00\x7e:DONE",
+                      " " * 63 + r"\x7e\x00\x7e", r"\x7e\x01\x7e:PAUSE"]:
+            self.assertEqual(run(raster(), reply=reply).returncode, 1)
+        self.assertEqual(run(raster(), "WCZMode=Strict", reply="").returncode, 1)
+        self.rejected(raster(), "WCZMode=invalid")
+
+    def test_wcz_drain(self):
+        # A 46-byte framed stream fits one WCZ slice. Preload a CUPS
+        # side-channel response, so no timing or printer is involved.
+        for status in [1, 2]:  # OK, IO_ERROR
+            backend, channel = socket.socketpair()
+            with backend, channel, tempfile.NamedTemporaryFile() as job:
+                job.write(raster())
+                job.flush()
+                backend.sendall(bytes([2, status, 0, 0]))
+                args = ["bash", "-c", 'exec 4<&0; exec "$@"', "_",
+                        os.getenv("FILTER", "build/rastertod450bt"), "1", "tester",
+                        "label", "1", "WaitForCompletion=0", job.name]
+                result = subprocess.run(args, stdin=channel, capture_output=True, timeout=3,
+                                        env=dict(os.environ, PRINTER="WCZ245BT-experimental",
+                                                 DEVICE_URI="bluetooth://test", PPD="ppd/D450BT.ppd"))
+                channel.close()
+                backend.settimeout(1)
+                self.assertEqual(backend.recv(128), bytes([2, 0, 0, 0]))
+                self.assertEqual(backend.recv(1), b"")
+                self.assertEqual(result.returncode, status - 1, result.stderr)
+                self.assertEqual(b"PRINT 1,1" in result.stdout, status == 1)
+
+    def test_wcz_pacing(self):
+        data = raster()
+        baseline = run(data)
+        for printer, uri, mode, size in [
+            ("WCZ245BT-experimental", "bluetooth://test", "", 128),
+            ("WCZ245BT-experimental", "bluetooth://test", "WCZMode=Standard", 32),
+            ("WCZ245BT-experimental", "usb://test", "", 32),
+            ("D450BT", "bluetooth://test", "WCZMode=Fast", 32),
+        ]:
+            with patch.dict(os.environ, PRINTER=printer, DEVICE_URI=uri):
+                result = run(data, mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, baseline.stdout)
+            self.assertIn(f"pacing {size} bytes".encode(), result.stderr)
+
+    @patch.dict(os.environ, PRINTER="WCZ245BT-experimental", DEVICE_URI="bluetooth://test")
+    def test_wcz_silent_pipe(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as channel, os.fdopen(writer, "wb"), tempfile.NamedTemporaryFile() as job:
+            job.write(raster())
+            job.flush()
+            args = ["bash", "-c", 'exec 3<&0; exec "$@"', "_",
+                    os.getenv("FILTER", "build/rastertod450bt"), "1", "tester",
+                    "label", "1", "WaitForCompletion=60", job.name]
+            start = time.monotonic()
+            result = subprocess.run(args, stdin=channel, capture_output=True, timeout=5)
+            self.assertGreaterEqual(time.monotonic() - start, 1.9)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Physical completion unknown", result.stderr)
+        self.assertEqual(result.stdout.count(b"PRINT 1,1"), 1)
 
     def test_timeout(self):
         # Keep a silent writer in the parent. A shell helper sleeping in
@@ -189,6 +255,7 @@ mock_info() {
         script = Path("install.sh").read_text()
         script = script.replace("/Library/Printers", "$ROOT/printers")
         script = script.replace("/private/tmp", "$ROOT")
+        script = script.replace("/usr/bin/git", "mock_git")
         script = script.replace("/usr/bin/stat", "mock_stat")
         script = script.replace("/usr/bin/sudo", "mock_sudo")
         script = script.replace("/usr/bin/lpstat", "mock_lpstat")
@@ -209,17 +276,21 @@ mock_lpstat() {
     [[ $1 == -h && $2 == /private/var/run/cupsd ]] || return 2
     case "$3" in
         -e) echo "$EXISTING" ;;
-        -v) return 0 ;;
+        -v) if [[ $# == 4 ]]; then echo "${4}的裝置： bluetooth://${FOUND:-test}"; fi ;;
+        -o) echo "$EXISTING" ;;
     esac
 }
 mock_info() { echo "direct bluetooth://test"; }
+mock_git() { echo e30d2ce010c163bd8416273064f5bad76629f09d; }
 mock_build() {
+    if [[ -d $stage/old ]]; then printf original > "$stage/old/filter"; return; fi
     printf reviewed > "$stage/filter"
     mkdir "$stage/compiler-cache"
     ln -s "$ROOT/ppd" "$stage/link"
 }
 mock_sudo() {
     echo "$*" >> "$ROOT/log"
+    if [[ $1 == /usr/bin/install ]]; then cp "$9" "${10}"; return; fi
     if [[ $1 == /usr/sbin/lpadmin && $DENY == yes ]]; then
         echo "lpadmin: Unauthorized" >&2
         return 1
@@ -236,6 +307,29 @@ mock_sudo() {
             copy.write_text(mocks + script)
             target = driver / "rastertod450bt"
             log = root / "log"
+            queue = "WCZ245BT-experimental"
+            for mode, before, after, uri, jobs in [
+                ("--update", b"original", b"reviewed", "test", ""),
+                ("--rollback", b"reviewed", b"original", "test", ""),
+                ("--update", b"original", None, "other", ""),
+                ("--update", b"original", None, "test", "stopped job"),
+                ("--update", b"unknown", None, "test", ""),
+            ]:
+                log.write_text("")
+                target.write_bytes(before)
+                result = subprocess.run(
+                    ["bash", copy, mode, queue, "bluetooth://test"],
+                    input=queue + "\n", text=True, capture_output=True,
+                    env=dict(os.environ, ROOT=folder, META="0:0:755", EXISTING=jobs,
+                             FOUND=uri, DENY="no"))
+                self.assertEqual(result.returncode == 0, after is not None, result.stderr)
+                self.assertEqual(target.read_bytes(), after or before)
+                calls = log.read_text().splitlines()
+                if after:
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(calls[1].startswith("/usr/bin/install -S "))
+                else:
+                    self.assertEqual(calls, [])
             for mode, data, meta, existing, success in [
                 ("--resume", b"reviewed", "0:0:755", "", True),
                 ("--resume", b"changed", "0:0:755", "", False),

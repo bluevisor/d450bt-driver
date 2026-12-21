@@ -28,14 +28,18 @@ enter_source() {
 
 # macOS lpinfo can fail with "Bad file descriptor" when given -h.
 # Only use the default scheduler after checking that it is local.
-check_destination() {
-    local devices
+local_server() {
     server=$(/usr/bin/lpstat -H) || die "Cannot identify CUPS server"
     case $server in
         localhost:631|127.0.0.1:631|/private/var/run/cupsd|/var/run/cupsd) ;;
         /private/var/run/cups/cups.sock|/var/run/cups/cups.sock) ;;
         *) die "Expected the default local CUPS server" ;;
     esac
+}
+
+check_destination() {
+    local devices
+    local_server
     devices=$(/usr/sbin/lpinfo --include-schemes "${uri%%:*}" --timeout 30 -v) ||
         die "CUPS discovery failed"
     unique_device "$uri" <<< "$devices" || die "Device absent or ambiguous"
@@ -50,17 +54,58 @@ verify_filter() {
         [[ $(/usr/bin/stat -f '%u:%g:%Lp' "$path") == 0:0:755 ]] ||
             die "Expected root:wheel and mode 755 on $path"
     done
-    /usr/bin/cmp -s "$stage/filter" "$filter" ||
-        die "Installed filter differs from the fresh build. No queue created."
+    /usr/bin/cmp -s "$1" "$filter" ||
+        die "Installed filter differs from the expected build. Stop and check the installation."
+}
+
+# Updates only replace a known binary. Never create, edit or delete a queue.
+check_existing() {
+    local device jobs
+    device=$(/usr/bin/lpstat -h "$server" -v "$queue") || die "Queue not found"
+    [[ $device != *$'\n'* && ( $device == *" $uri" || $device == *"：$uri" ) ]] || die "Unexpected queue URI"
+    jobs=$(/usr/bin/lpstat -h "$server" -o "$queue") || die "Cannot check jobs"
+    [[ -z $jobs ]] || die "Clear the WCZ queue before updating. Do not retry printed jobs."
+}
+
+change_filter() {
+    # Rebuild the exact pre-update source shipped at 50643b1 from local Git.
+    # Both builds use the same reviewed, unchanged raster header and miniLZO.
+    local old=e30d2ce010c163bd8416273064f5bad76629f09d
+    local expected=$stage/old/filter replacement=$stage/filter
+    /bin/mkdir "$stage/old"
+    GIT_NO_LAZY_FETCH=1 /usr/bin/git --no-replace-objects cat-file blob "$old" > "$stage/old/rastertod450bt.c" ||
+        die "Need the original Git checkout with the prior filter source"
+    [[ $(/usr/bin/git hash-object --no-filters "$stage/old/rastertod450bt.c") == "$old" ]] ||
+        die "Unexpected previous source"
+    /usr/bin/env -i PATH="$PATH" TMPDIR="$stage" /usr/bin/clang -O2 -Wall \
+        -Wno-deprecated-declarations -arch arm64 -arch x86_64 -o "$stage/old/filter" \
+        -Isrc "$stage/old/rastertod450bt.c" src/minilzo/minilzo.c -lcups -lcupsimage -lm
+    if [[ $change == --rollback ]]; then
+        expected=$stage/filter
+        replacement=$stage/old/filter
+    else
+        echo "Fast WCZ mode allows unconfirmed delivery on silence or ACK alone."
+    fi
+    verify_filter "$expected"
+    printf '%s filter for %s on %s? Type the queue name to proceed: ' "$change" "$queue" "$uri"
+    read -r answer
+    [[ $answer == "$queue" ]] || die "Canceled"
+    /usr/bin/sudo -v
+    check_existing
+    verify_filter "$expected"
+    /usr/bin/sudo /usr/bin/install -S -o root -g wheel -m 755 "$replacement" "$filter"
+    verify_filter "$replacement"
+    echo "Filter verified. No queue settings changed or jobs submitted."
 }
 
 main() {
-    local check_only=0 resume=0 server
+    local check_only=0 resume=0 server change=""
     case ${1:-} in
         --check) check_only=1; shift ;;
         --resume) resume=1; shift ;;
+        --update|--rollback) change=$1; shift ;;
     esac
-    [[ $# == 2 ]] || die "Usage: $0 [--check|--resume] D450BT|WCZ245BT-experimental 'device-uri'"
+    [[ $# == 2 ]] || die "Usage: $0 [--check|--resume|--update|--rollback] D450BT|WCZ245BT-experimental 'device-uri'"
     case $1 in
         D450BT) queue=D450BT ;;
         WCZ245BT-experimental)
@@ -84,11 +129,18 @@ main() {
     mode=$(/usr/bin/stat -f '%Lp' /Library/Printers)
     (( (8#$mode & 0022) == 0 )) || die "Writable printer directory"
     [[ ! -L ppd && -f ppd/D450BT.ppd && ! -L ppd/D450BT.ppd ]] || die "Unsafe PPD"
-    if (( !resume )); then
-        [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
+    if [[ -n $change ]]; then
+        [[ $queue == WCZ245BT-experimental && $uri == bluetooth://* ]] ||
+            die "This update only supports the experimental WCZ Bluetooth queue"
+        local_server
+        check_existing
+    else
+        if (( !resume )); then
+            [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
+        fi
+        echo "Checking device and queue availability..."
+        check_destination
     fi
-    echo "Checking device and queue availability..."
-    check_destination
 
     # A forced TCP connection can prompt for a separate CUPS root password.
     # Only administer the verified local Unix socket, never fall back to TCP.
@@ -105,11 +157,15 @@ main() {
     /usr/bin/env -i PATH="$PATH" TMPDIR="$stage" /usr/bin/clang -O2 -Wall \
         -Wno-deprecated-declarations -arch arm64 -arch x86_64 -o "$stage/filter" \
         src/rastertod450bt.c src/minilzo/minilzo.c -lcups -lcupsimage -lm
+    if [[ -n $change ]]; then
+        change_filter
+        return
+    fi
     /usr/bin/sed "s| 0 rastertod450bt\"| 0 $filter\"|" ppd/D450BT.ppd > "$stage/driver.ppd"
     /usr/bin/grep -Fqx "*cupsFilter: \"application/vnd.cups-raster 0 $filter\"" "$stage/driver.ppd" ||
         die "Unexpected filter declaration"
     if (( resume )); then
-        verify_filter
+        verify_filter "$stage/filter"
         echo "Installed filter matches the fresh build. Only the queue will be created."
     fi
     printf 'Create unshared %s on %s? Type the queue name to proceed: ' "$queue" "$uri"
@@ -124,7 +180,7 @@ main() {
     fi
     echo "Rechecking local destinations..."
     check_queue
-    verify_filter
+    verify_filter "$stage/filter"
     echo "Creating the unshared CUPS queue via $server..."
     echo "If CUPS asks for a root password, cancel with Ctrl+C."
     /usr/bin/sudo /usr/sbin/lpadmin -h "$server" -p "$queue" -E -v "$uri" \

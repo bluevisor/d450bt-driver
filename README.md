@@ -2,15 +2,65 @@
 
 CUPS raster to TSPL for the 203 dpi D450BT. The reference for regression
 tests is the D450BT filter at `e1427e61f93ff246b45f6a8ea87b089eb99c93b8`.
-Hardware observations below are from the original D450BT project.
+D450BT hardware observations below are from the original project.
 
-**WCZ 245BT printing is experimental and untested.** On macOS 15.8.4
-the Bluetooth backend reported `MDL:PM-245-BT` and `CMD:PT-CBP` for
-`QR380A-245-2158`. Discovery does not establish TSPL, compression,
-media or status compatibility.
-The experimental queue uses exactly the D450BT protocol. Verify the
-physical unit, Bluetooth address, 203 dpi resolution and supported command
-set independently before sending anything. Stop if uncertain.
+**WCZ 245BT remains experimental.** A user reported one clear, complete,
+correctly sized 4×6 label on macOS 15.8.4 using the original pacing.
+The backend advertised `MDL:PM-245-BT` and `CMD:PT-CBP`. The user observed
+about a minute before paper moved, then a stopped job because the driver
+could not confirm completion. The faster settings below have only been
+tested in software. Verify your device, resolution and stock separately.
+
+## Update an existing experimental WCZ Bluetooth queue
+
+If a label printed and its job is stopped, cancel **only that job** in Print
+Center with the × button. Retrying could print a duplicate. Wait for an
+empty queue and keep other jobs off this filter during the update.
+Use the same private Git checkout and developer tools as the prior
+installation. Replace the placeholder with the exact URI from `lpstat -v`.
+
+```sh
+git pull --ff-only
+git diff 50643b1 HEAD
+make test
+queue=WCZ245BT-experimental
+uri='REPLACE_WITH_VERIFIED_URI'
+./install.sh --update "$queue" "$uri"
+```
+
+This is a filter-only upgrade from 50643b1. It needs no connected
+printer. It builds both versions locally, verifies the installed filter
+against the previous build and checks the queue URI and job list before
+replacing the binary. It leaves the PPD, queue and sharing settings intact.
+If the byte comparison fails, stop and check the source and toolchain.
+To undo the update from the same checkout with the queue empty, use
+`./install.sh --rollback "$queue" "$uri"`. A source ZIP lacks the prior
+Git object needed for these two commands.
+
+Only the exact scheduler queue `WCZ245BT-experimental` selects the new
+profile. A known non-Bluetooth URI disables it. The profile applies even
+when CUPS omits the device URI. Select a per-job alternative with
+`lp -o WCZMode=Standard` or `lp -o WCZMode=Strict` alongside your usual
+destination and file arguments.
+
+| WCZMode | Bytes per drain | Drain timeout | Completion policy |
+|---|---:|---:|---|
+| Fast (WCZ default) | 128 | 20 ms | Allow silence or ACK only |
+| Standard | 32 | 50 ms | Allow silence or ACK only |
+| Strict | 32 | 50 ms | Require DONE, as on D450BT |
+
+Fast and Standard wait up to two seconds for initial replies, capped by
+`WaitForCompletion`. With silence, EOF or only acknowledgement frames,
+CUPS can finish the job **without proof of physical printing**. Missing
+back channels behave the same way. Late errors and silent data loss may go
+undetected. A reported rejection or I/O failure still fails the job.
+Other replies such as `:DOING` or `:PAUSE` require `:DONE` within the
+configured deadline. Explicitly setting `WaitForCompletion=0` disables
+all back-channel checks, including rejection detection.
+
+On the next real label, check completeness and barcode readability before
+trusting the result. If output is incomplete, try Standard on a future
+test label. Check for delayed or duplicate output before resubmitting.
 
 ## Apple Silicon local checks
 
@@ -160,7 +210,7 @@ PackBits runs. Other raster formats require conversion first.
 
 Pages are validated and compressed individually. Already transmitted bytes
 or earlier pages cannot be recalled. A drain timeout supplies pacing only.
-The default completion check requires a back channel and a `:DONE` reply.
+The D450BT completion check requires a back channel and a `:DONE` reply.
 Rejection, EOF or a deadline without completion fails the job. ACK alone
 means acceptance. Use `WaitForCompletion=0` only if you explicitly accept
 unconfirmed delivery, including for offline capture. A blocked OS write
@@ -184,7 +234,7 @@ Options:
   `-o GapHeight=2..6`, `-o GapOffset=0..3`
 - `-o Rotate=180` — rotate output 180°
 - `-o WaitForCompletion=0|15|60|180` — poll printer until :DONE after PRINT
-  (default 60 s; 0 disables)
+  (default 60 s, 0 disables, WCZ exceptions above)
 
 ### Rendering modes
 
@@ -275,7 +325,7 @@ whole-frame LZO with decimal-ASCII length.
 
 ### Pacing / flow control (vendor "SendNowAndRead")
 
-The vendor filter writes the framed stream in **32-byte slices**; after
+The D450BT profile writes the framed stream in **32-byte slices**; after
 each slice it flushes stdout and issues
 `cupsSideChannelDoRequest(CUPS_SC_CMD_DRAIN_OUTPUT, timeout=0.05)` (0.01
 in the Linux build) — i.e. it asks the *backend* to confirm delivery to
