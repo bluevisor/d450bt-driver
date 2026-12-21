@@ -107,6 +107,17 @@ darkness. Check physical output before retrying any failed job.
 /usr/bin/lpstat -h localhost -o "$queue"
 ```
 
+## Interrupted installation
+
+If your own install copied the filter but no queue appears in `lpstat -v`,
+keep the same checkout, SDK and compiler. With the original queue and URI
+variables set, run `./install.sh --resume "$queue" "$uri"` as yourself.
+This repeats device and destination checks and compares a fresh build
+byte for byte with the root-owned filter before requesting sudo. It only
+creates the unshared queue. It never replaces the filter. If the files
+differ (even due to build variation), stop and investigate. If CUPS stalls,
+record the last progress line and check `lpstat -v` again before retrying.
+
 ## Removal and partial installations
 
 Set `queue` to the exact name created above. Verify its URI, installed

@@ -42,13 +42,25 @@ check_destination() {
     check_queue
 }
 
+verify_filter() {
+    [[ -d $driver && ! -L $driver && -f $filter && ! -L $filter ]] ||
+        die "Expected a real driver directory and regular filter"
+    local path
+    for path in "$driver" "$filter"; do
+        [[ $(/usr/bin/stat -f '%u:%g:%Lp' "$path") == 0:0:755 ]] ||
+            die "Expected root:wheel and mode 755 on $path"
+    done
+    /usr/bin/cmp -s "$stage/filter" "$filter" ||
+        die "Installed filter differs from the fresh build. No queue created."
+}
+
 main() {
-    local check_only=0
-    if [[ ${1:-} == --check ]]; then
-        check_only=1
-        shift
-    fi
-    [[ $# == 2 ]] || die "Usage: $0 [--check] D450BT|WCZ245BT-experimental 'device-uri'"
+    local check_only=0 resume=0
+    case ${1:-} in
+        --check) check_only=1; shift ;;
+        --resume) resume=1; shift ;;
+    esac
+    [[ $# == 2 ]] || die "Usage: $0 [--check|--resume] D450BT|WCZ245BT-experimental 'device-uri'"
     case $1 in
         D450BT) queue=D450BT ;;
         WCZ245BT-experimental)
@@ -72,7 +84,10 @@ main() {
     mode=$(/usr/bin/stat -f '%Lp' /Library/Printers)
     (( (8#$mode & 0022) == 0 )) || die "Writable printer directory"
     [[ ! -L ppd && -f ppd/D450BT.ppd && ! -L ppd/D450BT.ppd ]] || die "Unsafe PPD"
-    [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
+    if (( !resume )); then
+        [[ ! -e $driver && ! -L $driver ]] || die "Driver path already exists"
+    fi
+    echo "Checking device and queue availability..."
     check_destination
 
     umask 077
@@ -84,15 +99,27 @@ main() {
     /usr/bin/sed "s| 0 rastertod450bt\"| 0 $filter\"|" ppd/D450BT.ppd > "$stage/driver.ppd"
     /usr/bin/grep -Fqx "*cupsFilter: \"application/vnd.cups-raster 0 $filter\"" "$stage/driver.ppd" ||
         die "Unexpected filter declaration"
+    if (( resume )); then
+        verify_filter
+        echo "Installed filter matches the fresh build. Only the queue will be created."
+    fi
     printf 'Create unshared %s on %s? Type the queue name to proceed: ' "$queue" "$uri"
     read -r answer
     [[ $answer == "$queue" ]] || die "Canceled"
     /usr/bin/sudo -v
-    /usr/bin/sudo /bin/mkdir -m 755 "$driver"
-    /usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 "$stage/filter" "$filter"
+    echo "Administrator authentication succeeded."
+    if (( !resume )); then
+        echo "Installing the filter..."
+        /usr/bin/sudo /bin/mkdir -m 755 "$driver"
+        /usr/bin/sudo /usr/bin/install -o root -g wheel -m 755 "$stage/filter" "$filter"
+    fi
+    echo "Rechecking local destinations..."
     check_queue
+    verify_filter
+    echo "Creating the unshared CUPS queue..."
     /usr/bin/sudo /usr/sbin/lpadmin -h localhost -p "$queue" -E -v "$uri" \
         -P "$stage/driver.ppd" -o printer-is-shared=false
+    /usr/bin/lpstat -h localhost -v "$queue"
 }
 
 check_queue() {

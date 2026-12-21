@@ -184,6 +184,76 @@ mock_info() {
             self.assertEqual(result.returncode == 0, success, result.stderr)
             self.assertEqual("No changes made" in result.stdout, success)
 
+    def test_resume(self):
+        # Exercise a private copy with no real admin, printer or compiler calls.
+        script = Path("install.sh").read_text()
+        script = script.replace("/Library/Printers", "$ROOT/printers")
+        script = script.replace("/private/tmp", "$ROOT")
+        script = script.replace("/usr/bin/stat", "mock_stat")
+        script = script.replace("/usr/bin/sudo", "mock_sudo")
+        script = script.replace("/usr/bin/lpstat", "mock_lpstat")
+        script = script.replace("/usr/sbin/lpinfo", "mock_info")
+        script = script.replace("/usr/bin/env -i", "mock_build")
+        script = script.replace("[[ $EUID != 0 && -t 0 && -t 1 ]]", "true")
+        mocks = """
+mock_stat() {
+    case "$2" in
+        %u) echo 0 ;;
+        %Lp) echo 755 ;;
+        %u:%g:%Lp) echo "$META" ;;
+        *) return 1 ;;
+    esac
+}
+mock_lpstat() {
+    if [[ $1 == -H ]]; then echo /private/var/run/cupsd; return; fi
+    case "$3" in
+        -e) echo "$EXISTING" ;;
+        -v) return 0 ;;
+    esac
+}
+mock_info() { echo "direct bluetooth://test"; }
+mock_build() { printf reviewed > "$stage/filter"; }
+mock_sudo() { echo "$*" >> "$ROOT/log"; }
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            driver = root / "printers" / "D450BT"
+            driver.mkdir(parents=True)
+            (root / "ppd").mkdir()
+            (root / "ppd/D450BT.ppd").write_bytes(Path("ppd/D450BT.ppd").read_bytes())
+            copy = root / "install.sh"
+            copy.write_text(mocks + script)
+            target = driver / "rastertod450bt"
+            log = root / "log"
+            for mode, data, meta, existing, success in [
+                ("--resume", b"reviewed", "0:0:755", "", True),
+                ("--resume", b"changed", "0:0:755", "", False),
+                ("--resume", b"reviewed", "501:0:755", "", False),
+                ("--resume", b"reviewed", "0:0:777", "", False),
+                ("--resume", b"reviewed", "0:0:755", "D450BT", False),
+                ("", b"reviewed", "0:0:755", "", False),
+                ("--resume", None, "0:0:755", "", False),
+            ]:
+                log.write_text("")
+                if data is None:
+                    target.unlink()
+                    target.symlink_to(root / "ppd/D450BT.ppd")
+                else:
+                    target.write_bytes(data)
+                result = subprocess.run(
+                    ["bash", copy, *mode.split(), "D450BT", "bluetooth://test"],
+                    input="D450BT\n", text=True, capture_output=True,
+                    env=dict(os.environ, ROOT=folder, META=meta, EXISTING=existing))
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                calls = log.read_text().splitlines()
+                if success:
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], "-v")
+                    self.assertTrue(calls[1].startswith("/usr/sbin/lpadmin -h localhost -p D450BT "))
+                    self.assertIn("printer-is-shared=false", calls[1])
+                else:
+                    self.assertEqual(calls, [])
+
     def test_selection(self):
         for listing, success in [("direct bluetooth://other", False),
                                  ("direct bluetooth://ab\ndirect bluetooth://ab", False),
